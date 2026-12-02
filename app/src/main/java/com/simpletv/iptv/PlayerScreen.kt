@@ -30,6 +30,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
@@ -49,10 +50,14 @@ fun PlayerScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     var currentIndex by remember { mutableIntStateOf(initialIndex.coerceIn(0, (channels.size - 1).coerceAtLeast(0))) }
     var retryTrigger by remember { mutableIntStateOf(0) }
+    var autoRetryCount by remember(currentIndex) { mutableIntStateOf(0) }
+    var pendingAutoRetry by remember(currentIndex) { mutableStateOf(false) }
+    var videoHeight by remember(currentIndex) { mutableIntStateOf(0) }
     val channel = channels.getOrNull(currentIndex) ?: return
 
     var showOsd by remember { mutableStateOf(true) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val focusRequester = remember { FocusRequester() }
 
     val dataSourceFactory = remember {
@@ -65,8 +70,22 @@ fun PlayerScreen(
             .build()
     }
 
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+
+    LaunchedEffect(showOsd) {
+        if (showOsd) {
+            nowMs = System.currentTimeMillis()
+        }
+    }
+
     LaunchedEffect(currentIndex, retryTrigger) {
         errorMsg = null
+        pendingAutoRetry = false
         val headers = mutableMapOf<String, String>()
         headers["User-Agent"] = channel.userAgent.ifBlank {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 VLC/3.0.20"
@@ -79,11 +98,39 @@ fun PlayerScreen(
         exoPlayer.prepare()
     }
 
+    LaunchedEffect(pendingAutoRetry) {
+        if (pendingAutoRetry) {
+            delay(2500L)
+            pendingAutoRetry = false
+            retryTrigger++
+        }
+    }
+
     DisposableEffect(exoPlayer, lifecycleOwner) {
         val listener = object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.height > 0) {
+                    videoHeight = videoSize.height
+                }
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) {
+                    autoRetryCount = 0
+                    errorMsg = null
+                }
+            }
+
             override fun onPlayerError(error: PlaybackException) {
-                errorMsg = "Stream gangguan (${error.errorCodeName}). Tekan OK untuk Retry atau Atas/Bawah pindah channel."
-                showOsd = true
+                if (autoRetryCount < 2) {
+                    autoRetryCount++
+                    errorMsg = "Menghubungkan ulang ($autoRetryCount/2)..."
+                    showOsd = true
+                    pendingAutoRetry = true
+                } else {
+                    errorMsg = "Stream gangguan (${error.errorCodeName}). Tekan OK untuk Retry atau Atas/Bawah pindah channel."
+                    showOsd = true
+                }
             }
         }
         val lifecycleObserver = LifecycleEventObserver { _, event ->
@@ -117,9 +164,9 @@ fun PlayerScreen(
 
     val epgKey = channel.id.substringBeforeLast("_")
     val progs = epgMap[epgKey].orEmpty()
-    val nowMs = System.currentTimeMillis()
     val currentProg = progs.firstOrNull { it.isLive(nowMs) } ?: progs.firstOrNull { it.startMs >= nowMs }
     val nextProg = progs.firstOrNull { it.startMs > (currentProg?.startMs ?: nowMs) }
+    val (abbr, badgeColor) = remember(channel.name) { badgeStyle(channel.name) }
 
     Box(
         modifier = Modifier
@@ -142,6 +189,8 @@ fun PlayerScreen(
                         }
                         KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
                             if (errorMsg != null) {
+                                autoRetryCount = 0
+                                pendingAutoRetry = false
                                 retryTrigger++
                             } else {
                                 showOsd = !showOsd
@@ -157,6 +206,7 @@ fun PlayerScreen(
             factory = { ctx ->
                 PlayerView(ctx).apply {
                     useController = false
+                    keepScreenOn = true
                     player = exoPlayer
                 }
             },
@@ -179,18 +229,45 @@ fun PlayerScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "${channel.group.uppercase()} • ${channel.name}",
-                        color = Color(0xFFFDE68A),
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "● LIVE",
-                        color = Color(0xFFF87171),
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.ExtraBold
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        ChannelLogoBadge(
+                            logoUrl = channel.logoUrl,
+                            abbr = abbr,
+                            badgeColor = badgeColor,
+                            size = 34.dp
+                        )
+                        Text(
+                            text = "${channel.group.uppercase()} • ${channel.name}",
+                            color = Color(0xFFFDE68A),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (videoHeight > 0) {
+                            Text(
+                                text = "${videoHeight}p",
+                                color = Color(0xFFFDE68A),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .background(Color(0x33FFFFFF), RoundedCornerShape(4.dp))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                        Text(
+                            text = "● LIVE",
+                            color = Color(0xFFF87171),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(6.dp))

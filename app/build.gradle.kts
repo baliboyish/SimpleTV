@@ -12,8 +12,8 @@ android {
         applicationId = "com.simpletv.iptv"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.2.0"
+        versionCode = 4
+        versionName = "1.3.0"
     }
 
     buildTypes {
@@ -49,4 +49,6 @@ dependencies {
     implementation("androidx.media3:media3-datasource-okhttp:1.4.1")
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("io.coil-kt:coil-compose:2.7.0")
+    implementation("com.google.zxing:core:3.5.3")
 }

@@ -9,7 +9,9 @@ import androidx.annotation.OptIn
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -33,12 +35,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
@@ -48,9 +52,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
@@ -62,22 +69,13 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-
-private val CreamGradient = Brush.verticalGradient(
-    colors = listOf(Color(0xFFFFF8EE), Color(0xFFEFE3D0), Color(0xFFDECAB0))
-)
-private val IvoryCard = Color(0xFFFFFDF9)
-private val LatteSurface = Color(0xFFFAF5EC)
-private val CreamBorder = Color(0xFFD6C7B2)
-private val EspressoText = Color(0xFF1F1D1A)
-private val MochaMuted = Color(0xFF6B5E4E)
-private val CaramelAccent = Color(0xFFB45309)
-private val CaramelSoft = Color(0xFFFEF3C7)
-private val SelectedRowBg = Color(0xFFF3E8D6)
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 
 private val CardShape = RoundedCornerShape(14.dp)
 private val RowShape = RoundedCornerShape(8.dp)
-private val BadgeShape = RoundedCornerShape(7.dp)
 private val EpgSlotShape = RoundedCornerShape(10.dp)
 private val PillShape = RoundedCornerShape(24.dp)
 
@@ -94,7 +92,9 @@ private data class ChannelRowItem(
 private data class EpgSlotUi(
     val timeRange: String,
     val title: String,
-    val isLive: Boolean
+    val isLive: Boolean,
+    val progress: Float = 0f,
+    val remainingText: String = ""
 )
 
 @Immutable
@@ -155,6 +155,19 @@ private fun saveStringList(context: Context, key: String, list: List<String>) {
         .apply()
 }
 
+private fun loadThemeMode(context: Context): AppThemeMode {
+    val saved = context.getSharedPreferences("simpletv_prefs", Context.MODE_PRIVATE)
+        .getString("theme_mode", AppThemeMode.ESPRESSO.name)
+    return runCatching { AppThemeMode.valueOf(saved ?: "") }.getOrDefault(AppThemeMode.ESPRESSO)
+}
+
+private fun saveThemeMode(context: Context, mode: AppThemeMode) {
+    context.getSharedPreferences("simpletv_prefs", Context.MODE_PRIVATE)
+        .edit()
+        .putString("theme_mode", mode.name)
+        .apply()
+}
+
 private fun isOkKeyCode(code: Int): Boolean =
     code == KeyEvent.KEYCODE_DPAD_CENTER ||
         code == KeyEvent.KEYCODE_ENTER ||
@@ -165,6 +178,9 @@ private fun isOkKeyCode(code: Int): Boolean =
 fun SimpleTvApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    var themeMode by remember { mutableStateOf(loadThemeMode(context)) }
+    val palette = if (themeMode == AppThemeMode.ESPRESSO) EspressoPalette else CreamPalette
 
     var allChannels by remember { mutableStateOf<List<Channel>>(emptyList()) }
     var epgMap by remember { mutableStateOf<Map<String, List<EpgProgram>>>(emptyMap()) }
@@ -220,6 +236,23 @@ fun SimpleTvApp() {
     LaunchedEffect(Unit) {
         reloadData(forceRefresh = false)
         isLoading = false
+    }
+
+    // Keep EPG live progress & active show up to date if the app stays open for hours.
+    LaunchedEffect(allChannels, epgMap) {
+        if (allChannels.isEmpty() || epgMap.isEmpty()) return@LaunchedEffect
+        while (true) {
+            delay(60_000L)
+            val refreshed = withContext(Dispatchers.Default) {
+                buildEpgSnapshots(allChannels, epgMap)
+            }
+            epgByChannelId = refreshed
+        }
+    }
+
+    LaunchedEffect(allChannels) {
+        val validIds = allChannels.map { it.id }.toSet()
+        rowFocusRequesters.keys.retainAll(validIds)
     }
 
     val visibleChannels = remember(allChannels, selectedCategory, favoritesSet, pinnedTopList, pinnedTopSet) {
@@ -332,162 +365,238 @@ fun SimpleTvApp() {
         }
     }
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(CreamGradient)
-            .padding(horizontal = 44.dp, vertical = 24.dp)
+            .background(palette.bgGradient)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                Text(
-                    text = "ShellaTV",
-                    color = EspressoText,
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Black
-                )
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    for (cat in categories) {
-                        key(cat) {
-                            val tabReq = tabFocusRequesters.getOrPut(cat) { FocusRequester() }
-                            val label = if (cat == "Indonesia National News") "Berita ID" else cat
-                            CreamPill(
-                                label = label,
-                                selected = selectedCategory == cat,
-                                modifier = Modifier.focusRequester(tabReq),
-                                onDownKey = moveFocusToChannelList,
-                                onClick = {
-                                    if (selectedCategory != cat) {
-                                        selectedCategory = cat
-                                    }
-                                }
-                            )
-                        }
-                    }
-                }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                CreamPill(
-                    label = "+ Tambah Playlist",
-                    selected = false,
-                    onDownKey = moveFocusToChannelList,
-                    onClick = { showImportDialog = true }
-                )
-                CreamPill(
-                    label = if (isLoading) "Memuat..." else "Refresh",
-                    selected = false,
-                    onDownKey = moveFocusToChannelList,
-                    onClick = {
-                        scope.launch {
-                            isLoading = true
-                            reloadData(forceRefresh = true)
-                            isLoading = false
-                        }
-                    }
-                )
-            }
+        // Lightweight static radial ambient glows matching Dual Mode design (zero blur/animation).
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val r1 = size.maxDimension * 0.52f
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(palette.ambientTopRight, Color.Transparent),
+                    center = Offset(size.width * 0.78f, size.height * 0.25f),
+                    radius = r1
+                ),
+                center = Offset(size.width * 0.78f, size.height * 0.25f),
+                radius = r1
+            )
+            val r2 = size.maxDimension * 0.48f
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(palette.ambientBottomLeft, Color.Transparent),
+                    center = Offset(size.width * 0.18f, size.height * 0.85f),
+                    radius = r2
+                ),
+                center = Offset(size.width * 0.18f, size.height * 0.85f),
+                radius = r2
+            )
         }
 
-        Spacer(modifier = Modifier.height(14.dp))
-
-        if (isLoading && rowItems.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = CaramelAccent)
-            }
-        } else {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 44.dp, vertical = 24.dp)
+        ) {
             Row(
-                modifier = Modifier.fillMaxSize(),
-                horizontalArrangement = Arrangement.spacedBy(18.dp)
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Box(
+                Row(
                     modifier = Modifier
-                        .weight(0.34f)
-                        .fillMaxHeight()
-                        .background(IvoryCard, CardShape)
-                        .border(1.dp, CreamBorder, CardShape)
-                        .clip(CardShape)
+                        .weight(1f)
+                        .padding(end = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    if (rowItems.isEmpty()) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(18.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "Belum ada channel di kategori ini.\nTahan OK pada channel untuk menambah ke Favorit.",
-                                color = MochaMuted,
-                                fontSize = 13.sp,
-                                textAlign = TextAlign.Center
-                            )
-                        }
-                    } else {
-                        CompositionLocalProvider(LocalBringIntoViewSpec provides TvChannelListBringIntoViewSpec) {
-                            LazyColumn(
-                                state = listState,
-                                contentPadding = PaddingValues(vertical = 6.dp),
-                                modifier = Modifier.fillMaxSize()
-                            ) {
-                                itemsIndexed(
-                                    items = rowItems,
-                                    key = { _, item -> item.channel.id },
-                                    contentType = { _, _ -> "channel_row" }
-                                ) { index, item ->
-                                    val req = rowFocusRequesters.getOrPut(item.channel.id) { FocusRequester() }
-                                    ChannelListRow(
-                                        number = index + 1,
-                                        item = item,
-                                        focusRequester = req,
-                                        onUpFromTop = if (index == 0) moveFocusToActiveTab else null,
-                                        onFocused = { focusedChannelState.value = item.channel },
-                                        onClick = {
-                                            if (previewChannelState.value?.url == item.channel.url) {
-                                                previewChannelState.value = null
-                                                playingIndex = index
-                                            } else {
-                                                previewChannelState.value = item.channel
-                                            }
-                                        },
-                                        onLongClick = { optionsChannel = item.channel }
-                                    )
-                                }
+                    Text(
+                        text = "ShellaTV",
+                        color = palette.textPrimary,
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.Black
+                    )
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        for (cat in categories) {
+                            key(cat) {
+                                val tabReq = tabFocusRequesters.getOrPut(cat) { FocusRequester() }
+                                val label = if (cat == "Indonesia National News") "Berita ID" else cat
+                                CreamPill(
+                                    label = label,
+                                    selected = selectedCategory == cat,
+                                    palette = palette,
+                                    modifier = Modifier.focusRequester(tabReq),
+                                    onDownKey = moveFocusToChannelList,
+                                    onClick = {
+                                        if (selectedCategory != cat) {
+                                            selectedCategory = cat
+                                        }
+                                    }
+                                )
                             }
                         }
                     }
                 }
 
-                RightGuidePane(
-                    modifier = Modifier
-                        .weight(0.66f)
-                        .fillMaxHeight(),
-                    focusedChannelState = focusedChannelState,
-                    fallbackChannel = visibleChannels.firstOrNull(),
-                    previewChannelState = previewChannelState,
-                    epgByChannelId = epgByChannelId
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CreamPill(
+                        label = "+ Tambah Playlist",
+                        selected = false,
+                        palette = palette,
+                        onDownKey = moveFocusToChannelList,
+                        onClick = { showImportDialog = true }
+                    )
+                    CreamPill(
+                        label = if (isLoading) "Memuat..." else "Refresh",
+                        selected = false,
+                        palette = palette,
+                        onDownKey = moveFocusToChannelList,
+                        onClick = {
+                            if (!isLoading) {
+                                scope.launch {
+                                    isLoading = true
+                                    reloadData(forceRefresh = true)
+                                    isLoading = false
+                                }
+                            }
+                        }
+                    )
+                    CreamPill(
+                        label = if (themeMode == AppThemeMode.ESPRESSO) "🌙 Gelap" else "☀ Terang",
+                        selected = false,
+                        palette = palette,
+                        onDownKey = moveFocusToChannelList,
+                        onClick = {
+                            val next = if (themeMode == AppThemeMode.ESPRESSO) {
+                                AppThemeMode.CREAM
+                            } else {
+                                AppThemeMode.ESPRESSO
+                            }
+                            themeMode = next
+                            saveThemeMode(context, next)
+                        }
+                    )
+                    WibClockPill(palette = palette)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            if (isLoading && rowItems.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = palette.accent)
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalArrangement = Arrangement.spacedBy(18.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(0.34f)
+                            .fillMaxHeight()
+                            .background(palette.cardBg, CardShape)
+                            .border(1.dp, palette.cardBorder, CardShape)
+                            .clip(CardShape)
+                    ) {
+                        if (rowItems.isEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(18.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Belum ada channel di kategori ini.\nTahan OK pada channel untuk menambah ke Favorit.",
+                                    color = palette.textMuted,
+                                    fontSize = 13.sp,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        } else {
+                            CompositionLocalProvider(LocalBringIntoViewSpec provides TvChannelListBringIntoViewSpec) {
+                                LazyColumn(
+                                    state = listState,
+                                    contentPadding = PaddingValues(top = 6.dp, bottom = 18.dp),
+                                    modifier = Modifier.fillMaxSize()
+                                ) {
+                                    itemsIndexed(
+                                        items = rowItems,
+                                        key = { _, item -> item.channel.id },
+                                        contentType = { _, _ -> "channel_row" }
+                                    ) { index, item ->
+                                        val req = rowFocusRequesters.getOrPut(item.channel.id) { FocusRequester() }
+                                        ChannelListRow(
+                                            number = index + 1,
+                                            item = item,
+                                            palette = palette,
+                                            focusRequester = req,
+                                            onUpFromTop = if (index == 0) moveFocusToActiveTab else null,
+                                            onFocused = { focusedChannelState.value = item.channel },
+                                            onClick = {
+                                                if (previewChannelState.value?.url == item.channel.url) {
+                                                    previewChannelState.value = null
+                                                    playingIndex = index
+                                                } else {
+                                                    previewChannelState.value = item.channel
+                                                }
+                                            },
+                                            onLongClick = { optionsChannel = item.channel }
+                                        )
+                                    }
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .height(22.dp)
+                                    .background(
+                                        Brush.verticalGradient(
+                                            colors = listOf(Color.Transparent, palette.listFadeEnd)
+                                        )
+                                    )
+                            )
+                        }
+                    }
+
+                    RightGuidePane(
+                        modifier = Modifier
+                            .weight(0.66f)
+                            .fillMaxHeight(),
+                        palette = palette,
+                        focusedChannelState = focusedChannelState,
+                        fallbackChannel = visibleChannels.firstOrNull(),
+                        previewChannelState = previewChannelState,
+                        epgByChannelId = epgByChannelId
+                    )
+                }
             }
         }
     }
 
     if (showImportDialog) {
         ImportPlaylistDialog(
+            palette = palette,
+            getCustomPlaylists = { PlaylistRepository.getCustomPlaylists(context) },
             onPlaylistAdded = { name, url ->
                 PlaylistRepository.addCustomPlaylist(context, name, url)
-                scope.launch {
+                scope.launch(Dispatchers.Main) {
+                    isLoading = true
+                    reloadData(forceRefresh = true)
+                    isLoading = false
+                }
+            },
+            onPlaylistDeleted = { url ->
+                PlaylistRepository.removeCustomPlaylist(context, url)
+                scope.launch(Dispatchers.Main) {
                     isLoading = true
                     reloadData(forceRefresh = true)
                     isLoading = false
@@ -501,6 +610,7 @@ fun SimpleTvApp() {
         ChannelOptionsDialog(
             channel = ch,
             isFav = ch.url in favoritesSet,
+            palette = palette,
             onToggleFav = {
                 val updated = if (ch.url in favoritesSet) {
                     favoritesList.filter { it != ch.url }
@@ -528,6 +638,37 @@ fun SimpleTvApp() {
     }
 }
 
+@Composable
+private fun WibClockPill(palette: ShellaPalette) {
+    var timeText by remember { mutableStateOf("") }
+
+    LaunchedEffect(Unit) {
+        val fmt = SimpleDateFormat("HH:mm", Locale.getDefault()).apply {
+            timeZone = TimeZone.getTimeZone("Asia/Jakarta")
+        }
+        while (true) {
+            timeText = "${fmt.format(Date())} WIB"
+            delay(30_000L)
+        }
+    }
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .background(palette.pillBg, PillShape)
+            .border(1.dp, palette.pillBorder, PillShape)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+    ) {
+        Text(
+            text = timeText.ifBlank { "--:-- WIB" },
+            color = palette.textMuted,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
+    }
+}
+
 private fun buildEpgSnapshots(
     channels: List<Channel>,
     epgMap: Map<String, List<EpgProgram>>
@@ -544,7 +685,15 @@ private fun buildEpgSnapshots(
         val slots = ArrayList<EpgSlotUi>(3)
         for (p in progs) {
             if (p.stopMs >= nowMs) {
-                slots.add(EpgSlotUi(p.timeRangeWib(), p.title, p.isLive(nowMs)))
+                val isLive = p.isLive(nowMs)
+                val progress = if (isLive) p.progress(nowMs) else 0f
+                val remText = if (isLive && p.stopMs > nowMs) {
+                    val mins = ((p.stopMs - nowMs) / 60_000L).coerceAtLeast(1L)
+                    "Sisa $mins mnt"
+                } else {
+                    ""
+                }
+                slots.add(EpgSlotUi(p.timeRangeWib(), p.title, isLive, progress, remText))
                 if (slots.size == 3) break
             }
         }
@@ -560,6 +709,7 @@ private fun buildEpgSnapshots(
 @Composable
 private fun RightGuidePane(
     modifier: Modifier,
+    palette: ShellaPalette,
     focusedChannelState: State<Channel?>,
     fallbackChannel: Channel?,
     previewChannelState: State<Channel?>,
@@ -573,8 +723,8 @@ private fun RightGuidePane(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(0.64f)
-                .background(Color(0xFF1C1917), CardShape)
-                .border(1.dp, CreamBorder, CardShape)
+                .background(Color(0xFF14100E), CardShape)
+                .border(1.dp, palette.cardBorder, CardShape)
                 .clip(CardShape)
         ) {
             PreviewVideoSurface(previewChannelState = previewChannelState)
@@ -590,6 +740,7 @@ private fun RightGuidePane(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(0.36f),
+            palette = palette,
             focusedChannelState = focusedChannelState,
             fallbackChannel = fallbackChannel,
             epgByChannelId = epgByChannelId
@@ -627,6 +778,7 @@ private fun BoxScope.PreviewOverlayInfo(
     val active = focusedChannelState.value ?: fallbackChannel ?: return
     val previewChannel = previewChannelState.value
     val epgInfo = epgByChannelId[active.id]
+    val (abbr, badgeColor) = remember(active.name) { badgeStyle(active.name) }
 
     Row(
         modifier = Modifier
@@ -663,34 +815,45 @@ private fun BoxScope.PreviewOverlayInfo(
         )
     }
 
-    Column(
+    Row(
         modifier = Modifier
             .align(Alignment.BottomStart)
             .fillMaxWidth()
-            .background(Color(0xD91C1917))
-            .padding(horizontal = 16.dp, vertical = 10.dp)
+            .background(PreviewScrimGradient)
+            .padding(start = 16.dp, end = 16.dp, top = 28.dp, bottom = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text(
-            text = active.name,
-            color = Color.White,
-            fontSize = 20.sp,
-            fontWeight = FontWeight.Black,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+        ChannelLogoBadge(
+            logoUrl = active.logoUrl,
+            abbr = abbr,
+            badgeColor = badgeColor,
+            size = 34.dp
         )
-        Text(
-            text = epgInfo?.bannerSubtitle ?: "Siaran Langsung",
-            color = Color(0xFFFDE68A),
-            fontSize = 13.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = active.name,
+                color = Color.White,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Black,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = epgInfo?.bannerSubtitle ?: "Siaran Langsung",
+                color = Color(0xFFFDE68A),
+                fontSize = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 
 @Composable
 private fun EpgScheduleBox(
     modifier: Modifier,
+    palette: ShellaPalette,
     focusedChannelState: State<Channel?>,
     fallbackChannel: Channel?,
     epgByChannelId: Map<String, ChannelEpgInfo>
@@ -710,13 +873,13 @@ private fun EpgScheduleBox(
     val active = settledChannel ?: rawActive
     Box(
         modifier = modifier
-            .background(IvoryCard, CardShape)
-            .border(1.dp, CreamBorder, CardShape)
+            .background(palette.cardBg, CardShape)
+            .border(1.dp, palette.cardBorder, CardShape)
             .padding(14.dp)
     ) {
         if (active == null) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) {
-                Text("Pilih channel untuk melihat jadwal acara.", color = MochaMuted, fontSize = 13.sp)
+                Text("Pilih channel untuk melihat jadwal acara.", color = palette.textMuted, fontSize = 13.sp)
             }
             return@Box
         }
@@ -733,13 +896,13 @@ private fun EpgScheduleBox(
             ) {
                 Text(
                     text = "JADWAL ACARA (EPG • WIB)",
-                    color = MochaMuted,
+                    color = palette.textMuted,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
                     text = active.name,
-                    color = CaramelAccent,
+                    color = palette.accent,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
@@ -751,7 +914,7 @@ private fun EpgScheduleBox(
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) {
                     Text(
                         text = "Jadwal EPG belum tersedia untuk channel ini.",
-                        color = MochaMuted,
+                        color = palette.textMuted,
                         fontSize = 13.sp
                     )
                 }
@@ -765,10 +928,10 @@ private fun EpgScheduleBox(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxHeight()
-                                .background(if (slot.isLive) CaramelSoft else LatteSurface, EpgSlotShape)
+                                .background(if (slot.isLive) palette.epgLiveBg else palette.epgSlotBg, EpgSlotShape)
                                 .border(
                                     width = 1.dp,
-                                    color = if (slot.isLive) CaramelAccent else CreamBorder,
+                                    color = if (slot.isLive) palette.accent else palette.cardBorder,
                                     shape = EpgSlotShape
                                 )
                                 .padding(10.dp),
@@ -781,7 +944,7 @@ private fun EpgScheduleBox(
                             ) {
                                 Text(
                                     text = slot.timeRange,
-                                    color = if (slot.isLive) CaramelAccent else MochaMuted,
+                                    color = if (slot.isLive) palette.accent else palette.textMuted,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1
@@ -793,14 +956,43 @@ private fun EpgScheduleBox(
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.ExtraBold,
                                         modifier = Modifier
-                                            .background(CaramelAccent, RoundedCornerShape(4.dp))
+                                            .background(palette.accent, RoundedCornerShape(4.dp))
                                             .padding(horizontal = 5.dp, vertical = 1.dp)
                                     )
                                 }
                             }
+
+                            if (slot.isLive) {
+                                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(4.dp)
+                                            .clip(RoundedCornerShape(2.dp))
+                                            .background(palette.epgProgressTrack)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth(slot.progress.coerceIn(0.02f, 1f))
+                                                .fillMaxHeight()
+                                                .background(palette.accent)
+                                        )
+                                    }
+                                    if (slot.remainingText.isNotEmpty()) {
+                                        Text(
+                                            text = slot.remainingText,
+                                            color = palette.accent,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+
                             Text(
                                 text = slot.title,
-                                color = EspressoText,
+                                color = palette.textPrimary,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 2,
@@ -818,6 +1010,7 @@ private fun EpgScheduleBox(
 private fun ChannelOptionsDialog(
     channel: Channel,
     isFav: Boolean,
+    palette: ShellaPalette,
     onToggleFav: () -> Unit,
     onPinToTop: () -> Unit,
     onDismiss: () -> Unit
@@ -837,8 +1030,8 @@ private fun ChannelOptionsDialog(
         Column(
             modifier = Modifier
                 .width(400.dp)
-                .background(IvoryCard, CardShape)
-                .border(2.dp, CreamBorder, CardShape)
+                .background(palette.dialogBg, CardShape)
+                .border(2.dp, palette.dialogBorder, CardShape)
                 .onPreviewKeyEvent { ev ->
                     val code = ev.nativeKeyEvent.keyCode
                     if (isOkKeyCode(code)) {
@@ -869,7 +1062,7 @@ private fun ChannelOptionsDialog(
         ) {
             Text(
                 text = channel.name,
-                color = EspressoText,
+                color = palette.textPrimary,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Black,
                 maxLines = 1,
@@ -877,13 +1070,14 @@ private fun ChannelOptionsDialog(
             )
             Text(
                 text = "Pilih aksi untuk channel ini:",
-                color = MochaMuted,
+                color = palette.textMuted,
                 fontSize = 13.sp
             )
 
             CreamPill(
                 label = if (isFav) "★ Hapus dari Favorit" else "☆ Tambah ke Favorit",
                 selected = isFav,
+                palette = palette,
                 fullWidth = true,
                 modifier = Modifier.focusRequester(firstOptionFocus),
                 onClick = onToggleFav
@@ -891,12 +1085,14 @@ private fun ChannelOptionsDialog(
             CreamPill(
                 label = "⬆ Pindahkan ke Atas",
                 selected = false,
+                palette = palette,
                 fullWidth = true,
                 onClick = onPinToTop
             )
             CreamPill(
                 label = "Tutup",
                 selected = false,
+                palette = palette,
                 fullWidth = true,
                 onClick = onDismiss
             )
@@ -909,6 +1105,8 @@ private fun ChannelOptionsDialog(
 fun AutoPreviewPlayer(channel: Channel) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    var isBuffering by remember(channel.url) { mutableStateOf(true) }
+    var previewError by remember(channel.url) { mutableStateOf<String?>(null) }
 
     val dataSourceFactory = remember {
         OkHttpDataSource.Factory(NetworkClient.okHttp)
@@ -921,6 +1119,8 @@ fun AutoPreviewPlayer(channel: Channel) {
     }
 
     LaunchedEffect(channel.url) {
+        isBuffering = true
+        previewError = null
         val headers = mutableMapOf<String, String>()
         headers["User-Agent"] = channel.userAgent.ifBlank {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 VLC/3.0.20"
@@ -934,6 +1134,23 @@ fun AutoPreviewPlayer(channel: Channel) {
     }
 
     DisposableEffect(exoPlayer, lifecycleOwner) {
+        val playerListener = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                when (playbackState) {
+                    Player.STATE_BUFFERING -> isBuffering = true
+                    Player.STATE_READY -> {
+                        isBuffering = false
+                        previewError = null
+                    }
+                    Player.STATE_IDLE, Player.STATE_ENDED -> isBuffering = false
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                isBuffering = false
+                previewError = "Preview gangguan (${error.errorCodeName}) • OK untuk Fullscreen"
+            }
+        }
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> exoPlayer.pause()
@@ -941,24 +1158,43 @@ fun AutoPreviewPlayer(channel: Channel) {
                 else -> Unit
             }
         }
+        exoPlayer.addListener(playerListener)
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            exoPlayer.removeListener(playerListener)
             exoPlayer.release()
         }
     }
 
-    AndroidView(
-        factory = { ctx ->
-            PlayerView(ctx).apply {
-                useController = false
-                player = exoPlayer
-            }
-        },
-        update = { view -> view.player = exoPlayer },
-        onRelease = { view -> view.player = null },
-        modifier = Modifier.fillMaxSize()
-    )
+    Box(modifier = Modifier.fillMaxSize()) {
+        AndroidView(
+            factory = { ctx ->
+                PlayerView(ctx).apply {
+                    useController = false
+                    keepScreenOn = true
+                    player = exoPlayer
+                }
+            },
+            update = { view -> view.player = exoPlayer },
+            onRelease = { view -> view.player = null },
+            modifier = Modifier.fillMaxSize()
+        )
+
+        val statusLabel = previewError ?: if (isBuffering) "Memuat stream..." else null
+        if (statusLabel != null) {
+            Text(
+                text = statusLabel,
+                color = if (previewError != null) Color(0xFFFCA5A5) else Color(0xFFFDE68A),
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .background(Color(0xCC14100E), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
+            )
+        }
+    }
 }
 
 private fun findCurrentProgram(progs: List<EpgProgram>?, nowMs: Long = System.currentTimeMillis()): EpgProgram? {
@@ -966,37 +1202,11 @@ private fun findCurrentProgram(progs: List<EpgProgram>?, nowMs: Long = System.cu
     return progs.firstOrNull { it.isLive(nowMs) } ?: progs.firstOrNull { it.startMs >= nowMs }
 }
 
-private fun badgeStyle(name: String): Pair<String, Color> {
-    val n = name.lowercase()
-    return when {
-        "rcti" in n -> "RCTI" to Color(0xFFDC2626)
-        "antv" in n -> "ANTV" to Color(0xFFB91C1C)
-        "sctv" in n -> "SCTV" to Color(0xFF2563EB)
-        "indosiar" in n -> "IDS" to Color(0xFFE11D48)
-        "mnctv" in n -> "MNC" to Color(0xFF0284C7)
-        "gtv" in n -> "GTV" to Color(0xFF7C3AED)
-        "trans7" in n -> "T7" to Color(0xFF0F766E)
-        "trans tv" in n -> "TTV" to Color(0xFF059669)
-        "mdtv" in n || "net" in n -> "NET" to Color(0xFF4F46E5)
-        "rtv" in n -> "RTV" to Color(0xFFEA580C)
-        "moji" in n -> "MOJI" to Color(0xFFDB2777)
-        "cnn" in n -> "CNN" to Color(0xFFDC2626)
-        "kompas" in n -> "KMP" to Color(0xFF1D4ED8)
-        "metro" in n -> "MTR" to Color(0xFF0369A1)
-        "tvone" in n -> "ONE" to Color(0xFFB91C1C)
-        "inews" in n -> "iN" to Color(0xFF0EA5E9)
-        "tvri" in n -> "TVRI" to Color(0xFF1E3A8A)
-        "cbs" in n -> "CBS" to Color(0xFF334155)
-        "fox" in n -> "FOX" to Color(0xFF1E40AF)
-        "abc" in n -> "ABC" to Color(0xFF0F172A)
-        else -> name.take(3).uppercase() to CaramelAccent
-    }
-}
-
 @Composable
 private fun ChannelListRow(
     number: Int,
     item: ChannelRowItem,
+    palette: ShellaPalette,
     focusRequester: FocusRequester,
     onUpFromTop: (() -> Boolean)? = null,
     onFocused: () -> Unit,
@@ -1013,9 +1223,9 @@ private fun ChannelListRow(
             .fillMaxWidth()
             .height(54.dp)
             .padding(horizontal = 6.dp, vertical = 2.dp)
-            .background(if (focused) SelectedRowBg else IvoryCard, RowShape)
+            .background(if (focused) palette.rowFocusedBg else palette.rowBg, RowShape)
             .then(
-                if (focused) Modifier.border(2.dp, CaramelAccent, RowShape)
+                if (focused) Modifier.border(2.dp, palette.rowFocusedBorder, RowShape)
                 else Modifier
             )
             .focusRequester(focusRequester)
@@ -1071,31 +1281,23 @@ private fun ChannelListRow(
     ) {
         Text(
             text = number.toString().padStart(2, '0'),
-            color = if (focused) CaramelAccent else MochaMuted,
+            color = if (focused) palette.accent else palette.textMuted,
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold
         )
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .size(30.dp)
-                .background(item.badgeColor, BadgeShape)
-        ) {
-            Text(
-                text = item.abbr,
-                color = Color.White,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Black,
-                maxLines = 1
-            )
-        }
+        ChannelLogoBadge(
+            logoUrl = item.channel.logoUrl,
+            abbr = item.abbr,
+            badgeColor = item.badgeColor,
+            size = 30.dp
+        )
         Column(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.Center
         ) {
             Text(
                 text = if (item.isFav) "★ ${item.channel.name}" else item.channel.name,
-                color = EspressoText,
+                color = palette.textPrimary,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
@@ -1103,7 +1305,7 @@ private fun ChannelListRow(
             )
             Text(
                 text = item.nowPlaying,
-                color = MochaMuted,
+                color = palette.textMuted,
                 fontSize = 12.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -1114,11 +1316,23 @@ private fun ChannelListRow(
 
 @Composable
 fun ImportPlaylistDialog(
+    palette: ShellaPalette,
+    getCustomPlaylists: () -> List<CustomPlaylist>,
     onPlaylistAdded: (name: String, url: String) -> Unit,
+    onPlaylistDeleted: (url: String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val server = remember { PhoneImportServer(8787, onPlaylistAdded) }
+    val server = remember {
+        PhoneImportServer(
+            port = 8787,
+            getCustomPlaylists = getCustomPlaylists,
+            onPlaylistAdded = onPlaylistAdded,
+            onPlaylistDeleted = onPlaylistDeleted
+        )
+    }
     val localIp = remember { server.getLocalIpAddress() }
+    val importUrl = remember(localIp) { "http://$localIp:8787" }
+    val qrBitmap = remember(importUrl) { generateQrBitmap(importUrl, 240) }
     val closeFocus = remember { FocusRequester() }
 
     DisposableEffect(Unit) {
@@ -1134,38 +1348,80 @@ fun ImportPlaylistDialog(
         }
     }
 
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Row(
             modifier = Modifier
-                .width(440.dp)
-                .background(IvoryCard, CardShape)
-                .border(2.dp, CreamBorder, CardShape)
+                .width(600.dp)
+                .background(palette.dialogBg, CardShape)
+                .border(2.dp, palette.dialogBorder, CardShape)
                 .padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(22.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "Tambah Playlist dari HP",
-                color = EspressoText,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Black
-            )
-            Text("1. Pastikan HP & TV di Wi-Fi yang sama.", color = EspressoText, fontSize = 14.sp)
-            Text("2. Buka browser di HP dan ketik alamat ini:", color = EspressoText, fontSize = 14.sp)
-            Text(
-                text = "http://$localIp:8787",
-                color = CaramelAccent,
-                fontSize = 22.sp,
-                fontWeight = FontWeight.Black
-            )
-            Text("3. Masukkan URL M3U lalu klik Kirim ke TV.", color = MochaMuted, fontSize = 13.sp)
-            Spacer(modifier = Modifier.height(4.dp))
-            CreamPill(
-                label = "Tutup",
-                selected = true,
-                fullWidth = true,
-                modifier = Modifier.focusRequester(closeFocus),
-                onClick = onDismiss
-            )
+            if (qrBitmap != null) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(168.dp)
+                            .background(Color.White, RoundedCornerShape(12.dp))
+                            .border(1.dp, palette.cardBorder, RoundedCornerShape(12.dp))
+                            .padding(10.dp)
+                    ) {
+                        Image(
+                            bitmap = qrBitmap,
+                            contentDescription = "QR Code Import Playlist",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    Text(
+                        text = "Scan pakai kamera HP",
+                        color = palette.textMuted,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Tambah & Kelola Playlist",
+                    color = palette.textPrimary,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Black
+                )
+                Text("1. Pastikan HP & TV di Wi-Fi yang sama.", color = palette.textPrimary, fontSize = 13.sp)
+                Text("2. Scan QR di samping atau buka alamat ini:", color = palette.textPrimary, fontSize = 13.sp)
+                Text(
+                    text = importUrl,
+                    color = palette.accent,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Black
+                )
+                Text(
+                    text = "3. Tambah URL M3U atau hapus playlist tambahan langsung dari browser HP.",
+                    color = palette.textMuted,
+                    fontSize = 12.sp
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                CreamPill(
+                    label = "Tutup",
+                    selected = true,
+                    palette = palette,
+                    fullWidth = true,
+                    modifier = Modifier.focusRequester(closeFocus),
+                    onClick = onDismiss
+                )
+            }
         }
     }
 }
@@ -1174,6 +1430,7 @@ fun ImportPlaylistDialog(
 fun CreamPill(
     label: String,
     selected: Boolean,
+    palette: ShellaPalette,
     modifier: Modifier = Modifier,
     fullWidth: Boolean = false,
     onDownKey: (() -> Boolean)? = null,
@@ -1184,16 +1441,16 @@ fun CreamPill(
     val interactionSource = remember { MutableInteractionSource() }
 
     val bg = when {
-        focused -> CaramelAccent
-        selected -> CaramelSoft
-        else -> IvoryCard
+        focused -> palette.accent
+        selected -> palette.pillSelectedBg
+        else -> palette.pillBg
     }
     val textColor = when {
         focused -> Color.White
-        selected -> CaramelAccent
-        else -> EspressoText
+        selected -> palette.pillSelectedText
+        else -> palette.textPrimary
     }
-    val borderColor = if (focused || selected) CaramelAccent else CreamBorder
+    val borderColor = if (focused || selected) palette.accent else palette.pillBorder
     val borderWidth = if (focused) 2.dp else 1.dp
 
     Box(
