@@ -111,7 +111,7 @@ class PhoneImportServer(
         <head>
           <meta charset="UTF-8"/>
           <meta name="viewport" content="width=device-width,initial-scale=1"/>
-          <title>SimpleTV — Kirim Playlist</title>
+          <title>ShellaTV — Kirim Playlist</title>
           <style>
             body{margin:0;font-family:system-ui,sans-serif;background:#090d16;color:#f8fafc;padding:24px 16px;}
             .card{max-width:460px;margin:0 auto;background:#111827;border:1px solid #1e293b;border-radius:14px;padding:22px;}
@@ -125,7 +125,7 @@ class PhoneImportServer(
         </head>
         <body>
           <div class="card">
-            <h2>SimpleTV — Import Playlist</h2>
+            <h2>ShellaTV — Import Playlist</h2>
             <p>Kirim link M3U / M3U8 dari HP langsung ke TV.</p>
             <form method="POST" action="/">
               <label>Nama Playlist</label>

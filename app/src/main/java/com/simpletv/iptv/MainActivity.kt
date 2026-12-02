@@ -24,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -46,9 +47,12 @@ import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
 private val CreamBg = Color(0xFFF5EFE6)
-private val IvoryCard = Color(0xFFFFFDF9)
-private val LatteSurface = Color(0xFFFAF5EC)
-private val CreamBorder = Color(0xFFE2D7C5)
+private val CreamGradient = Brush.verticalGradient(
+    colors = listOf(Color(0xFFFFF8EE), Color(0xFFEFE3D0), Color(0xFFDECAB0))
+)
+private val IvoryCard = Color(0xCCFFFDF9)
+private val LatteSurface = Color(0x99FAF5EC)
+private val CreamBorder = Color(0xBFD6C7B2)
 private val EspressoText = Color(0xFF1F1D1A)
 private val MochaMuted = Color(0xFF786B59)
 private val CaramelAccent = Color(0xFFB45309)
@@ -211,7 +215,7 @@ fun SimpleTvApp() {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(CreamBg)
+            .background(CreamGradient)
             .padding(horizontal = 28.dp, vertical = 18.dp)
     ) {
         Row(
@@ -221,7 +225,7 @@ fun SimpleTvApp() {
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                 Text(
-                    text = "SimpleTV",
+                    text = "ShellaTV",
                     color = EspressoText,
                     fontSize = 24.sp,
                     fontWeight = FontWeight.Black
