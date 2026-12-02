@@ -6,45 +6,48 @@ import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.annotation.OptIn
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.AnimationSpec
+import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.*
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.media3.common.MediaItem
@@ -53,22 +56,82 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val CreamGradient = Brush.verticalGradient(
     colors = listOf(Color(0xFFFFF8EE), Color(0xFFEFE3D0), Color(0xFFDECAB0))
 )
-private val IvoryCard = Color(0xCCFFFDF9)
-private val LatteSurface = Color(0x99FAF5EC)
-private val CreamBorder = Color(0xBFD6C7B2)
+private val IvoryCard = Color(0xFFFFFDF9)
+private val LatteSurface = Color(0xFFFAF5EC)
+private val CreamBorder = Color(0xFFD6C7B2)
 private val EspressoText = Color(0xFF1F1D1A)
 private val MochaMuted = Color(0xFF6B5E4E)
 private val CaramelAccent = Color(0xFFB45309)
 private val CaramelSoft = Color(0xFFFEF3C7)
 private val SelectedRowBg = Color(0xFFF3E8D6)
+
+private val CardShape = RoundedCornerShape(14.dp)
+private val RowShape = RoundedCornerShape(8.dp)
+private val BadgeShape = RoundedCornerShape(7.dp)
+private val EpgSlotShape = RoundedCornerShape(10.dp)
+private val PillShape = RoundedCornerShape(24.dp)
+
+@Immutable
+private data class ChannelRowItem(
+    val channel: Channel,
+    val isFav: Boolean,
+    val nowPlaying: String,
+    val abbr: String,
+    val badgeColor: Color
+)
+
+@Immutable
+private data class EpgSlotUi(
+    val timeRange: String,
+    val title: String,
+    val isLive: Boolean
+)
+
+@Immutable
+private data class ChannelEpgInfo(
+    val nowTitle: String,
+    val bannerSubtitle: String,
+    val slots: List<EpgSlotUi>
+)
+
+/**
+ * LOCKED Android TV BringIntoViewSpec for LazyColumn (DO NOT MODIFY — see AGENTS.md):
+ * 1. Keeps a 1.15x row lookahead margin at top & bottom of the viewport so adjacent rows are
+ *    already composed before D-Pad focus moves onto them.
+ * 2. Uses a tight 70ms LinearOutSlowInEasing curve instead of Compose's default ~350ms curve,
+ *    giving crisp carbon-smooth TV scrolling with zero rubber-band jitter.
+ */
+@kotlin.OptIn(ExperimentalFoundationApi::class)
+private val TvChannelListBringIntoViewSpec = object : BringIntoViewSpec {
+    override val scrollAnimationSpec: AnimationSpec<Float> =
+        tween(durationMillis = 70, easing = LinearOutSlowInEasing)
+
+    override fun calculateScrollDistance(
+        offset: Float,
+        size: Float,
+        containerSize: Float
+    ): Float {
+        if (containerSize <= 0f) return 0f
+        val margin = (size * 1.15f).coerceAtMost(containerSize * 0.25f)
+        val topLimit = margin
+        val bottomLimit = (containerSize - margin).coerceAtLeast(topLimit + size)
+        return when {
+            offset < topLimit -> offset - topLimit
+            offset + size > bottomLimit -> (offset + size) - bottomLimit
+            else -> 0f
+        }
+    }
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -92,6 +155,12 @@ private fun saveStringList(context: Context, key: String, list: List<String>) {
         .apply()
 }
 
+private fun isOkKeyCode(code: Int): Boolean =
+    code == KeyEvent.KEYCODE_DPAD_CENTER ||
+        code == KeyEvent.KEYCODE_ENTER ||
+        code == KeyEvent.KEYCODE_NUMPAD_ENTER
+
+@kotlin.OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SimpleTvApp() {
     val context = LocalContext.current
@@ -99,17 +168,26 @@ fun SimpleTvApp() {
 
     var allChannels by remember { mutableStateOf<List<Channel>>(emptyList()) }
     var epgMap by remember { mutableStateOf<Map<String, List<EpgProgram>>>(emptyMap()) }
+    var epgByChannelId by remember { mutableStateOf<Map<String, ChannelEpgInfo>>(emptyMap()) }
     var isLoading by remember { mutableStateOf(true) }
     var selectedCategory by remember { mutableStateOf("Nasional TV") }
-    var focusedChannel by remember { mutableStateOf<Channel?>(null) }
-    var previewChannel by remember { mutableStateOf<Channel?>(null) }
+
+    // Held in MutableState containers without reading .value in SimpleTvApp so neither D-Pad focus
+    // changes nor toggling Live Preview ever recompose SimpleTvApp or LazyColumn.
+    val focusedChannelState = remember { mutableStateOf<Channel?>(null) }
+    val previewChannelState = remember { mutableStateOf<Channel?>(null) }
+
     var playingIndex by remember { mutableStateOf<Int?>(null) }
-    var lastPlayedUrl by remember { mutableStateOf<String?>(null) }
+    var pendingFocusId by remember { mutableStateOf<String?>(null) }
+    var initialFocusDone by remember { mutableStateOf(false) }
+
     var showImportDialog by remember { mutableStateOf(false) }
     var optionsChannel by remember { mutableStateOf<Channel?>(null) }
 
-    val listState = rememberLazyListState()
+    // Fresh LazyListState per category avoids 1-frame scroll-clamping jumps when switching tabs.
+    val listState = remember(selectedCategory) { LazyListState(0, 0) }
     val rowFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
+    val tabFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
 
     var favoritesList by remember { mutableStateOf(loadStringList(context, "favorites_urls")) }
     var pinnedTopList by remember { mutableStateOf(loadStringList(context, "pinned_top_urls")) }
@@ -124,385 +202,284 @@ fun SimpleTvApp() {
         base
     }
 
-    LaunchedEffect(Unit) {
+    suspend fun reloadData(forceRefresh: Boolean) {
         coroutineScope {
-            val chDeferred = async { PlaylistRepository.loadChannels(context, forceRefresh = false) }
-            val epgDeferred = async { EpgRepository.loadEpg(context, forceRefresh = false) }
-            allChannels = chDeferred.await()
-            epgMap = epgDeferred.await()
-            isLoading = false
+            val chDeferred = async { PlaylistRepository.loadChannels(context, forceRefresh = forceRefresh) }
+            val epgDeferred = async { EpgRepository.loadEpg(context, forceRefresh = forceRefresh) }
+            val loadedChannels = chDeferred.await()
+            val loadedEpg = epgDeferred.await()
+            val precomputedEpg = withContext(Dispatchers.Default) {
+                buildEpgSnapshots(loadedChannels, loadedEpg)
+            }
+            allChannels = loadedChannels
+            epgMap = loadedEpg
+            epgByChannelId = precomputedEpg
         }
     }
 
+    LaunchedEffect(Unit) {
+        reloadData(forceRefresh = false)
+        isLoading = false
+    }
+
     val visibleChannels = remember(allChannels, selectedCategory, favoritesSet, pinnedTopList, pinnedTopSet) {
-        val base = when (selectedCategory) {
-            "Semua" -> allChannels
-            "Favorit" -> allChannels.filter { it.url in favoritesSet }
+        val raw = when (selectedCategory) {
+            "Semua" -> allChannels.distinctBy { "${it.name.lowercase()}|${it.url}" }
+            "Favorit" -> allChannels.filter { it.url in favoritesSet }.distinctBy { it.url }
             else -> allChannels.filter { it.group.equals(selectedCategory, ignoreCase = true) }
         }
-        if (pinnedTopList.isEmpty()) base
+        if (pinnedTopList.isEmpty()) raw
         else {
-            val pinned = pinnedTopList.mapNotNull { u -> base.firstOrNull { it.url == u } }
-            val rest = base.filter { it.url !in pinnedTopSet }
+            val pinned = pinnedTopList.mapNotNull { u -> raw.firstOrNull { it.url == u } }
+            val rest = raw.filter { it.url !in pinnedTopSet }
             pinned + rest
         }
     }
 
-    LaunchedEffect(visibleChannels) {
-        if (focusedChannel == null || focusedChannel !in visibleChannels) {
-            focusedChannel = visibleChannels.firstOrNull()
+    val rowItems = remember(visibleChannels, favoritesSet, epgByChannelId) {
+        visibleChannels.map { ch ->
+            val nowTitle = epgByChannelId[ch.id]?.nowTitle ?: "Siaran Langsung"
+            val (abbr, badgeColor) = badgeStyle(ch.name)
+            ChannelRowItem(
+                channel = ch,
+                isFav = ch.url in favoritesSet,
+                nowPlaying = nowTitle,
+                abbr = abbr,
+                badgeColor = badgeColor
+            )
         }
     }
 
-    LaunchedEffect(playingIndex) {
-        if (playingIndex == null && lastPlayedUrl != null) {
-            val idx = visibleChannels.indexOfFirst { it.url == lastPlayedUrl }
-            if (idx >= 0) {
+    LaunchedEffect(visibleChannels) {
+        val cur = focusedChannelState.value
+        if (cur == null || visibleChannels.none { it.id == cur.id }) {
+            focusedChannelState.value = visibleChannels.firstOrNull()
+        }
+        if (!initialFocusDone && visibleChannels.isNotEmpty()) {
+            initialFocusDone = true
+            pendingFocusId = visibleChannels.first().id
+        }
+    }
+
+    val activePlayIdx = playingIndex
+    if (activePlayIdx != null && visibleChannels.isNotEmpty()) {
+        PlayerScreen(
+            channels = visibleChannels,
+            initialIndex = activePlayIdx,
+            epgMap = epgMap,
+            onBack = { lastWatchedUrl ->
+                playingIndex = null
+                val match = visibleChannels.firstOrNull { it.url == lastWatchedUrl } ?: visibleChannels.firstOrNull()
+                pendingFocusId = match?.id
+            }
+        )
+        return
+    }
+
+    LaunchedEffect(pendingFocusId, playingIndex, optionsChannel, showImportDialog, visibleChannels) {
+        val targetId = pendingFocusId ?: return@LaunchedEffect
+        if (playingIndex != null || optionsChannel != null || showImportDialog) return@LaunchedEffect
+        val idx = visibleChannels.indexOfFirst { it.id == targetId }
+        if (idx >= 0) {
+            val visibleIndices = listState.layoutInfo.visibleItemsInfo.map { it.index }
+            if (idx !in visibleIndices) {
                 listState.scrollToItem(idx)
-                withFrameNanos { }
-                rowFocusRequesters[lastPlayedUrl]?.let { req ->
-                    try { req.requestFocus() } catch (_: Exception) {}
+            }
+            withFrameNanos { }
+            rowFocusRequesters[targetId]?.let { req ->
+                try {
+                    req.requestFocus()
+                } catch (_: Exception) {
                 }
             }
+            focusedChannelState.value = visibleChannels[idx]
+        }
+        pendingFocusId = null
+    }
+
+    val moveFocusToChannelList: () -> Boolean = {
+        if (rowItems.isNotEmpty()) {
+            val targetIdx = listState.firstVisibleItemIndex.coerceIn(0, rowItems.lastIndex)
+            val targetId = rowItems[targetIdx].channel.id
+            val req = rowFocusRequesters[targetId]
+            if (req != null) {
+                try {
+                    req.requestFocus()
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            } else {
+                pendingFocusId = targetId
+                true
+            }
+        } else {
+            true
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(CreamGradient)
-                .padding(horizontal = 44.dp, vertical = 24.dp)
+    val moveFocusToActiveTab: () -> Boolean = {
+        val req = tabFocusRequesters[selectedCategory]
+        if (req != null) {
+            try {
+                req.requestFocus()
+                true
+            } catch (_: Exception) {
+                false
+            }
+        } else {
+            false
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(CreamGradient)
+            .padding(horizontal = 44.dp, vertical = 24.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    Text(
-                        text = "ShellaTV",
-                        color = EspressoText,
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Black
-                    )
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(categories, key = { it }) { cat ->
+                Text(
+                    text = "ShellaTV",
+                    color = EspressoText,
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Black
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    for (cat in categories) {
+                        key(cat) {
+                            val tabReq = tabFocusRequesters.getOrPut(cat) { FocusRequester() }
                             val label = if (cat == "Indonesia National News") "Berita ID" else cat
                             CreamPill(
                                 label = label,
                                 selected = selectedCategory == cat,
-                                onClick = { selectedCategory = cat }
+                                modifier = Modifier.focusRequester(tabReq),
+                                onDownKey = moveFocusToChannelList,
+                                onClick = {
+                                    if (selectedCategory != cat) {
+                                        selectedCategory = cat
+                                    }
+                                }
                             )
                         }
                     }
                 }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    CreamPill(
-                        label = "+ Tambah Playlist",
-                        selected = false,
-                        onClick = { showImportDialog = true }
-                    )
-                    CreamPill(
-                        label = if (isLoading) "Memuat..." else "Refresh",
-                        selected = false,
-                        onClick = {
-                            scope.launch {
-                                isLoading = true
-                                coroutineScope {
-                                    val chD = async { PlaylistRepository.loadChannels(context, forceRefresh = true) }
-                                    val epgD = async { EpgRepository.loadEpg(context, forceRefresh = true) }
-                                    allChannels = chD.await()
-                                    epgMap = epgD.await()
-                                }
-                                isLoading = false
-                            }
-                        }
-                    )
-                }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                CreamPill(
+                    label = "+ Tambah Playlist",
+                    selected = false,
+                    onDownKey = moveFocusToChannelList,
+                    onClick = { showImportDialog = true }
+                )
+                CreamPill(
+                    label = if (isLoading) "Memuat..." else "Refresh",
+                    selected = false,
+                    onDownKey = moveFocusToChannelList,
+                    onClick = {
+                        scope.launch {
+                            isLoading = true
+                            reloadData(forceRefresh = true)
+                            isLoading = false
+                        }
+                    }
+                )
+            }
+        }
 
-            if (isLoading && visibleChannels.isEmpty()) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = CaramelAccent)
-                }
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxSize(),
-                    horizontalArrangement = Arrangement.spacedBy(18.dp)
+        Spacer(modifier = Modifier.height(14.dp))
+
+        if (isLoading && rowItems.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = CaramelAccent)
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxSize(),
+                horizontalArrangement = Arrangement.spacedBy(18.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(0.34f)
+                        .fillMaxHeight()
+                        .background(IvoryCard, CardShape)
+                        .border(1.dp, CreamBorder, CardShape)
+                        .clip(CardShape)
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = IvoryCard,
-                        border = BorderStroke(1.dp, CreamBorder),
-                        modifier = Modifier
-                            .weight(0.34f)
-                            .fillMaxHeight()
-                    ) {
-                        if (visibleChannels.isEmpty()) {
-                            Box(modifier = Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = "Belum ada channel di kategori ini.\nTahan OK pada channel untuk menambah ke Favorit.",
-                                    color = MochaMuted,
-                                    fontSize = 13.sp
-                                )
-                            }
-                        } else {
-                            val nowPlayingByUrl = remember(visibleChannels, epgMap) {
-                                val nowMs = System.currentTimeMillis()
-                                visibleChannels.associate { ch ->
-                                    val epgKey = ch.id.substringBeforeLast("_")
-                                    ch.url to (findCurrentProgram(epgMap[epgKey], nowMs)?.title ?: "Siaran Langsung")
-                                }
-                            }
+                    if (rowItems.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(18.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Belum ada channel di kategori ini.\nTahan OK pada channel untuk menambah ke Favorit.",
+                                color = MochaMuted,
+                                fontSize = 13.sp,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    } else {
+                        CompositionLocalProvider(LocalBringIntoViewSpec provides TvChannelListBringIntoViewSpec) {
                             LazyColumn(
                                 state = listState,
                                 contentPadding = PaddingValues(vertical = 6.dp),
                                 modifier = Modifier.fillMaxSize()
                             ) {
-                                itemsIndexed(visibleChannels, key = { _, ch -> ch.url }) { index, ch ->
-                                    val req = rowFocusRequesters.getOrPut(ch.url) { FocusRequester() }
+                                itemsIndexed(
+                                    items = rowItems,
+                                    key = { _, item -> item.channel.id },
+                                    contentType = { _, _ -> "channel_row" }
+                                ) { index, item ->
+                                    val req = rowFocusRequesters.getOrPut(item.channel.id) { FocusRequester() }
                                     ChannelListRow(
                                         number = index + 1,
-                                        channel = ch,
-                                        isFav = ch.url in favoritesSet,
-                                        nowPlaying = nowPlayingByUrl[ch.url] ?: "Siaran Langsung",
+                                        item = item,
                                         focusRequester = req,
-                                        onFocused = { focusedChannel = ch },
+                                        onUpFromTop = if (index == 0) moveFocusToActiveTab else null,
+                                        onFocused = { focusedChannelState.value = item.channel },
                                         onClick = {
-                                            if (previewChannel?.url == ch.url) {
-                                                lastPlayedUrl = ch.url
-                                                previewChannel = null
+                                            if (previewChannelState.value?.url == item.channel.url) {
+                                                previewChannelState.value = null
                                                 playingIndex = index
                                             } else {
-                                                previewChannel = ch
+                                                previewChannelState.value = item.channel
                                             }
                                         },
-                                        onLongClick = { optionsChannel = ch }
+                                        onLongClick = { optionsChannel = item.channel }
                                     )
                                 }
                             }
                         }
                     }
-
-                    val active = focusedChannel ?: visibleChannels.firstOrNull()
-                    Column(
-                        modifier = Modifier
-                            .weight(0.66f)
-                            .fillMaxHeight(),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        if (active != null) {
-                            val epgKey = active.id.substringBeforeLast("_")
-                            val progs = epgMap[epgKey].orEmpty()
-                            val nowMs = System.currentTimeMillis()
-                            val currentProg = remember(active.url, progs) { findCurrentProgram(progs, nowMs) }
-                            val upcoming3 = remember(active.url, progs) { progs.filter { it.stopMs >= nowMs }.take(3) }
-
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = Color(0xFF1C1917),
-                                border = BorderStroke(1.dp, CreamBorder),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .weight(0.64f)
-                            ) {
-                                Box(modifier = Modifier.fillMaxSize()) {
-                                    val pCh = previewChannel
-                                    if (pCh != null && playingIndex == null) {
-                                        AutoPreviewPlayer(channel = pCh)
-                                    } else {
-                                        Box(
-                                            modifier = Modifier.fillMaxSize(),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Text(
-                                                text = "Tekan OK 1x untuk Preview • OK 2x untuk Fullscreen",
-                                                color = Color(0xFFFDE68A),
-                                                fontSize = 15.sp,
-                                                fontWeight = FontWeight.SemiBold
-                                            )
-                                        }
-                                    }
-
-                                    Row(
-                                        modifier = Modifier
-                                            .align(Alignment.TopStart)
-                                            .fillMaxWidth()
-                                            .padding(14.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = if (pCh != null) "● LIVE PREVIEW" else "PREVIEW SIAP",
-                                            color = Color.White,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            modifier = Modifier
-                                                .background(
-                                                    if (pCh != null) Color(0xFFDC2626) else Color(0xFF786B59),
-                                                    RoundedCornerShape(6.dp)
-                                                )
-                                                .padding(horizontal = 8.dp, vertical = 3.dp)
-                                        )
-                                        Text(
-                                            text = if (pCh?.url == active.url) "Tekan OK lagi: Fullscreen" else "OK: Preview • Tahan OK: Opsi",
-                                            color = Color(0xFFF5EFE6),
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            modifier = Modifier
-                                                .background(Color(0x991C1917), RoundedCornerShape(6.dp))
-                                                .padding(horizontal = 10.dp, vertical = 4.dp)
-                                        )
-                                    }
-
-                                    Column(
-                                        modifier = Modifier
-                                            .align(Alignment.BottomStart)
-                                            .fillMaxWidth()
-                                            .background(Color(0xB31C1917))
-                                            .padding(horizontal = 16.dp, vertical = 10.dp)
-                                    ) {
-                                        Text(
-                                            text = active.name,
-                                            color = Color.White,
-                                            fontSize = 20.sp,
-                                            fontWeight = FontWeight.Black
-                                        )
-                                        Text(
-                                            text = currentProg?.let { "${it.title} • ${it.timeRangeWib()}" }
-                                                ?: "Siaran Langsung",
-                                            color = Color(0xFFFDE68A),
-                                            fontSize = 13.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                            }
-
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = IvoryCard,
-                                border = BorderStroke(1.dp, CreamBorder),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .weight(0.36f)
-                            ) {
-                                Crossfade(targetState = active.url, animationSpec = tween(220), label = "epg") { _ ->
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .padding(14.dp),
-                                        verticalArrangement = Arrangement.SpaceBetween
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween
-                                        ) {
-                                            Text(
-                                                text = "JADWAL ACARA (EPG • WIB)",
-                                                color = MochaMuted,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                            Text(
-                                                text = "3 Slot Terdekat",
-                                                color = MochaMuted,
-                                                fontSize = 12.sp
-                                            )
-                                        }
-
-                                        if (upcoming3.isEmpty()) {
-                                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) {
-                                                Text(
-                                                    text = "Jadwal EPG belum tersedia untuk channel ini.",
-                                                    color = MochaMuted,
-                                                    fontSize = 13.sp
-                                                )
-                                            }
-                                        } else {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                            ) {
-                                                for (prog in upcoming3) {
-                                                    val live = prog.isLive(nowMs)
-                                                    Surface(
-                                                        shape = RoundedCornerShape(10.dp),
-                                                        color = if (live) CaramelSoft else LatteSurface,
-                                                        border = BorderStroke(
-                                                            1.dp,
-                                                            if (live) CaramelAccent else CreamBorder
-                                                        ),
-                                                        modifier = Modifier
-                                                            .weight(1f)
-                                                            .fillMaxHeight()
-                                                    ) {
-                                                        Column(
-                                                            modifier = Modifier.padding(10.dp),
-                                                            verticalArrangement = Arrangement.SpaceBetween
-                                                        ) {
-                                                            Row(
-                                                                modifier = Modifier.fillMaxWidth(),
-                                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                                verticalAlignment = Alignment.CenterVertically
-                                                            ) {
-                                                                Text(
-                                                                    text = prog.timeRangeWib(),
-                                                                    color = if (live) CaramelAccent else MochaMuted,
-                                                                    fontSize = 12.sp,
-                                                                    fontWeight = FontWeight.Bold,
-                                                                    maxLines = 1
-                                                                )
-                                                                if (live) {
-                                                                    Text(
-                                                                        text = "LIVE",
-                                                                        color = Color.White,
-                                                                        fontSize = 10.sp,
-                                                                        fontWeight = FontWeight.ExtraBold,
-                                                                        modifier = Modifier
-                                                                            .background(CaramelAccent, RoundedCornerShape(4.dp))
-                                                                            .padding(horizontal = 5.dp, vertical = 1.dp)
-                                                                    )
-                                                                }
-                                                            }
-                                                            Text(
-                                                                text = prog.title,
-                                                                color = EspressoText,
-                                                                fontSize = 13.sp,
-                                                                fontWeight = FontWeight.Bold,
-                                                                maxLines = 2,
-                                                                overflow = TextOverflow.Ellipsis
-                                                            )
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
-            }
-        }
 
-        AnimatedVisibility(
-            visible = playingIndex != null && visibleChannels.isNotEmpty(),
-            enter = fadeIn(tween(220)),
-            exit = fadeOut(tween(180))
-        ) {
-            PlayerScreen(
-                channels = visibleChannels,
-                initialIndex = playingIndex ?: 0,
-                epgMap = epgMap,
-                onBack = { playingIndex = null }
-            )
+                RightGuidePane(
+                    modifier = Modifier
+                        .weight(0.66f)
+                        .fillMaxHeight(),
+                    focusedChannelState = focusedChannelState,
+                    fallbackChannel = visibleChannels.firstOrNull(),
+                    previewChannelState = previewChannelState,
+                    epgByChannelId = epgByChannelId
+                )
+            }
         }
     }
 
@@ -512,7 +489,7 @@ fun SimpleTvApp() {
                 PlaylistRepository.addCustomPlaylist(context, name, url)
                 scope.launch {
                     isLoading = true
-                    allChannels = PlaylistRepository.loadChannels(context, forceRefresh = true)
+                    reloadData(forceRefresh = true)
                     isLoading = false
                 }
             },
@@ -521,51 +498,409 @@ fun SimpleTvApp() {
     }
 
     optionsChannel?.let { ch ->
-        val isFav = ch.url in favoritesSet
-        var dialogReady by remember(ch.url) { mutableStateOf(false) }
-        val firstBtnFocus = remember { FocusRequester() }
-        LaunchedEffect(ch.url) {
-            try { firstBtnFocus.requestFocus() } catch (_: Exception) {}
-            delay(350)
-            dialogReady = true
-        }
-        AlertDialog(
-            onDismissRequest = { optionsChannel = null },
-            containerColor = IvoryCard,
-            title = {
-                Text(ch.name, color = EspressoText, fontWeight = FontWeight.Bold)
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    CreamPill(
-                        label = "⬆ Pindahkan ke Atas",
-                        selected = false,
-                        modifier = Modifier.focusRequester(firstBtnFocus),
-                        onClick = {
-                            if (!dialogReady) return@CreamPill
-                            val updated = (listOf(ch.url) + pinnedTopList.filter { it != ch.url })
-                            pinnedTopList = updated
-                            saveStringList(context, "pinned_top_urls", updated)
-                            optionsChannel = null
-                        }
-                    )
-                    CreamPill(
-                        label = if (isFav) "★ Hapus dari Favorit" else "☆ Tambah ke Favorit",
-                        selected = isFav,
-                        onClick = {
-                            if (!dialogReady) return@CreamPill
-                            val updated = if (isFav) favoritesList.filter { it != ch.url } else favoritesList + ch.url
-                            favoritesList = updated
-                            saveStringList(context, "favorites_urls", updated)
-                            optionsChannel = null
-                        }
-                    )
+        ChannelOptionsDialog(
+            channel = ch,
+            isFav = ch.url in favoritesSet,
+            onToggleFav = {
+                val updated = if (ch.url in favoritesSet) {
+                    favoritesList.filter { it != ch.url }
+                } else {
+                    favoritesList + ch.url
                 }
+                favoritesList = updated
+                saveStringList(context, "favorites_urls", updated)
+                optionsChannel = null
+                pendingFocusId = ch.id
             },
-            confirmButton = {
-                CreamPill(label = "Tutup", selected = true, onClick = { if (dialogReady) optionsChannel = null })
+            onPinToTop = {
+                val updated = listOf(ch.url) + pinnedTopList.filter { it != ch.url }
+                pinnedTopList = updated
+                saveStringList(context, "pinned_top_urls", updated)
+                optionsChannel = null
+                pendingFocusId = ch.id
+                scope.launch { listState.scrollToItem(0) }
+            },
+            onDismiss = {
+                optionsChannel = null
+                pendingFocusId = ch.id
             }
         )
+    }
+}
+
+private fun buildEpgSnapshots(
+    channels: List<Channel>,
+    epgMap: Map<String, List<EpgProgram>>
+): Map<String, ChannelEpgInfo> {
+    if (channels.isEmpty()) return emptyMap()
+    val nowMs = System.currentTimeMillis()
+    val out = HashMap<String, ChannelEpgInfo>(channels.size * 2)
+    for (ch in channels) {
+        val epgKey = ch.id.substringBeforeLast("_")
+        val progs = epgMap[epgKey].orEmpty()
+        val cur = findCurrentProgram(progs, nowMs)
+        val nowTitle = cur?.title ?: "Siaran Langsung"
+        val bannerSub = cur?.let { "${it.title} • ${it.timeRangeWib()}" } ?: "Siaran Langsung"
+        val slots = ArrayList<EpgSlotUi>(3)
+        for (p in progs) {
+            if (p.stopMs >= nowMs) {
+                slots.add(EpgSlotUi(p.timeRangeWib(), p.title, p.isLive(nowMs)))
+                if (slots.size == 3) break
+            }
+        }
+        out[ch.id] = ChannelEpgInfo(
+            nowTitle = nowTitle,
+            bannerSubtitle = bannerSub,
+            slots = slots
+        )
+    }
+    return out
+}
+
+@Composable
+private fun RightGuidePane(
+    modifier: Modifier,
+    focusedChannelState: State<Channel?>,
+    fallbackChannel: Channel?,
+    previewChannelState: State<Channel?>,
+    epgByChannelId: Map<String, ChannelEpgInfo>
+) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(0.64f)
+                .background(Color(0xFF1C1917), CardShape)
+                .border(1.dp, CreamBorder, CardShape)
+                .clip(CardShape)
+        ) {
+            PreviewVideoSurface(previewChannelState = previewChannelState)
+            PreviewOverlayInfo(
+                focusedChannelState = focusedChannelState,
+                fallbackChannel = fallbackChannel,
+                previewChannelState = previewChannelState,
+                epgByChannelId = epgByChannelId
+            )
+        }
+
+        EpgScheduleBox(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(0.36f),
+            focusedChannelState = focusedChannelState,
+            fallbackChannel = fallbackChannel,
+            epgByChannelId = epgByChannelId
+        )
+    }
+}
+
+@Composable
+private fun PreviewVideoSurface(previewChannelState: State<Channel?>) {
+    val previewChannel = previewChannelState.value
+    if (previewChannel != null) {
+        AutoPreviewPlayer(channel = previewChannel)
+    } else {
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "Tekan OK 1x untuk Preview • OK 2x untuk Fullscreen",
+                color = Color(0xFFFDE68A),
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+    }
+}
+
+@Composable
+private fun BoxScope.PreviewOverlayInfo(
+    focusedChannelState: State<Channel?>,
+    fallbackChannel: Channel?,
+    previewChannelState: State<Channel?>,
+    epgByChannelId: Map<String, ChannelEpgInfo>
+) {
+    val active = focusedChannelState.value ?: fallbackChannel ?: return
+    val previewChannel = previewChannelState.value
+    val epgInfo = epgByChannelId[active.id]
+
+    Row(
+        modifier = Modifier
+            .align(Alignment.TopStart)
+            .fillMaxWidth()
+            .padding(14.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = if (previewChannel != null) "● LIVE PREVIEW" else "PREVIEW SIAP",
+            color = Color.White,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.ExtraBold,
+            modifier = Modifier
+                .background(
+                    if (previewChannel != null) Color(0xFFDC2626) else Color(0xFF786B59),
+                    RoundedCornerShape(6.dp)
+                )
+                .padding(horizontal = 8.dp, vertical = 3.dp)
+        )
+        Text(
+            text = if (previewChannel?.url == active.url) {
+                "Tekan OK lagi: Fullscreen"
+            } else {
+                "OK: Preview • Tahan OK: Opsi"
+            },
+            color = Color(0xFFF5EFE6),
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier
+                .background(Color(0xCC1C1917), RoundedCornerShape(6.dp))
+                .padding(horizontal = 10.dp, vertical = 4.dp)
+        )
+    }
+
+    Column(
+        modifier = Modifier
+            .align(Alignment.BottomStart)
+            .fillMaxWidth()
+            .background(Color(0xD91C1917))
+            .padding(horizontal = 16.dp, vertical = 10.dp)
+    ) {
+        Text(
+            text = active.name,
+            color = Color.White,
+            fontSize = 20.sp,
+            fontWeight = FontWeight.Black,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = epgInfo?.bannerSubtitle ?: "Siaran Langsung",
+            color = Color(0xFFFDE68A),
+            fontSize = 13.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun EpgScheduleBox(
+    modifier: Modifier,
+    focusedChannelState: State<Channel?>,
+    fallbackChannel: Channel?,
+    epgByChannelId: Map<String, ChannelEpgInfo>
+) {
+    val rawActive = focusedChannelState.value ?: fallbackChannel
+    var settledChannel by remember { mutableStateOf(rawActive) }
+
+    LaunchedEffect(rawActive) {
+        if (settledChannel == null) {
+            settledChannel = rawActive
+        } else {
+            delay(55)
+            settledChannel = rawActive
+        }
+    }
+
+    val active = settledChannel ?: rawActive
+    Box(
+        modifier = modifier
+            .background(IvoryCard, CardShape)
+            .border(1.dp, CreamBorder, CardShape)
+            .padding(14.dp)
+    ) {
+        if (active == null) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) {
+                Text("Pilih channel untuk melihat jadwal acara.", color = MochaMuted, fontSize = 13.sp)
+            }
+            return@Box
+        }
+
+        val slots = epgByChannelId[active.id]?.slots.orEmpty()
+
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "JADWAL ACARA (EPG • WIB)",
+                    color = MochaMuted,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = active.name,
+                    color = CaramelAccent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (slots.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) {
+                    Text(
+                        text = "Jadwal EPG belum tersedia untuk channel ini.",
+                        color = MochaMuted,
+                        fontSize = 13.sp
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    for (slot in slots) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .background(if (slot.isLive) CaramelSoft else LatteSurface, EpgSlotShape)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (slot.isLive) CaramelAccent else CreamBorder,
+                                    shape = EpgSlotShape
+                                )
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = slot.timeRange,
+                                    color = if (slot.isLive) CaramelAccent else MochaMuted,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                                if (slot.isLive) {
+                                    Text(
+                                        text = "LIVE",
+                                        color = Color.White,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        modifier = Modifier
+                                            .background(CaramelAccent, RoundedCornerShape(4.dp))
+                                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = slot.title,
+                                color = EspressoText,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChannelOptionsDialog(
+    channel: Channel,
+    isFav: Boolean,
+    onToggleFav: () -> Unit,
+    onPinToTop: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var armedByFreshPress by remember(channel.id) { mutableStateOf(false) }
+    val firstOptionFocus = remember { FocusRequester() }
+
+    LaunchedEffect(channel.id) {
+        withFrameNanos { }
+        try {
+            firstOptionFocus.requestFocus()
+        } catch (_: Exception) {
+        }
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .width(400.dp)
+                .background(IvoryCard, CardShape)
+                .border(2.dp, CreamBorder, CardShape)
+                .onPreviewKeyEvent { ev ->
+                    val code = ev.nativeKeyEvent.keyCode
+                    if (isOkKeyCode(code)) {
+                        when (ev.type) {
+                            KeyEventType.KeyDown -> {
+                                if (ev.nativeKeyEvent.repeatCount == 0) {
+                                    armedByFreshPress = true
+                                    false
+                                } else {
+                                    !armedByFreshPress
+                                }
+                            }
+                            KeyEventType.KeyUp -> {
+                                if (!armedByFreshPress) {
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            else -> false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                .padding(22.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = channel.name,
+                color = EspressoText,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Black,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "Pilih aksi untuk channel ini:",
+                color = MochaMuted,
+                fontSize = 13.sp
+            )
+
+            CreamPill(
+                label = if (isFav) "★ Hapus dari Favorit" else "☆ Tambah ke Favorit",
+                selected = isFav,
+                fullWidth = true,
+                modifier = Modifier.focusRequester(firstOptionFocus),
+                onClick = onToggleFav
+            )
+            CreamPill(
+                label = "⬆ Pindahkan ke Atas",
+                selected = false,
+                fullWidth = true,
+                onClick = onPinToTop
+            )
+            CreamPill(
+                label = "Tutup",
+                selected = false,
+                fullWidth = true,
+                onClick = onDismiss
+            )
+        }
     }
 }
 
@@ -658,112 +993,121 @@ private fun badgeStyle(name: String): Pair<String, Color> {
     }
 }
 
-@kotlin.OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun ChannelListRow(
+private fun ChannelListRow(
     number: Int,
-    channel: Channel,
-    isFav: Boolean,
-    nowPlaying: String,
+    item: ChannelRowItem,
     focusRequester: FocusRequester,
+    onUpFromTop: (() -> Boolean)? = null,
     onFocused: () -> Unit,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
-    var longPressHandled by remember { mutableStateOf(false) }
-    val bg by animateColorAsState(
-        targetValue = if (focused) SelectedRowBg else Color.Transparent,
-        animationSpec = tween(140),
-        label = "rowBg"
-    )
-    val scale by animateFloatAsState(
-        targetValue = if (focused) 1.02f else 1f,
-        animationSpec = tween(140),
-        label = "rowScale"
-    )
-    val border = if (focused) BorderStroke(2.dp, CaramelAccent) else null
-    val (abbr, badgeColor) = remember(channel.name) { badgeStyle(channel.name) }
+    var okDownFresh by remember { mutableStateOf(false) }
+    var longPressTriggered by remember { mutableStateOf(false) }
+    val interactionSource = remember { MutableInteractionSource() }
 
-    Surface(
-        color = bg,
-        border = border,
-        shape = RoundedCornerShape(8.dp),
+    Row(
         modifier = Modifier
             .fillMaxWidth()
+            .height(54.dp)
             .padding(horizontal = 6.dp, vertical = 2.dp)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
+            .background(if (focused) SelectedRowBg else IvoryCard, RowShape)
+            .then(
+                if (focused) Modifier.border(2.dp, CaramelAccent, RowShape)
+                else Modifier
+            )
             .focusRequester(focusRequester)
-            .onFocusChanged {
-                focused = it.isFocused
-                if (!it.isFocused) longPressHandled = false
-                if (it.isFocused) onFocused()
+            .onFocusChanged { state ->
+                focused = state.isFocused
+                if (!state.isFocused) {
+                    okDownFresh = false
+                    longPressTriggered = false
+                } else {
+                    onFocused()
+                }
             }
             .onPreviewKeyEvent { ev ->
                 val code = ev.nativeKeyEvent.keyCode
-                if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER) {
-                    if (ev.type == KeyEventType.KeyDown && (ev.nativeKeyEvent.isLongPress || ev.nativeKeyEvent.repeatCount >= 4)) {
-                        if (!longPressHandled) {
-                            longPressHandled = true
-                            onLongClick()
+                if (code == KeyEvent.KEYCODE_DPAD_UP && ev.type == KeyEventType.KeyDown && onUpFromTop != null) {
+                    return@onPreviewKeyEvent onUpFromTop()
+                }
+                if (isOkKeyCode(code)) {
+                    when (ev.type) {
+                        KeyEventType.KeyDown -> {
+                            val rep = ev.nativeKeyEvent.repeatCount
+                            if (rep == 0) {
+                                okDownFresh = true
+                                longPressTriggered = false
+                            } else if (okDownFresh && !longPressTriggered && (ev.nativeKeyEvent.isLongPress || rep >= 5)) {
+                                longPressTriggered = true
+                                onLongClick()
+                            }
+                            true
                         }
-                        true
-                    } else if (ev.type == KeyEventType.KeyUp && longPressHandled) {
-                        longPressHandled = false
-                        true
-                    } else false
-                } else false
+                        KeyEventType.KeyUp -> {
+                            val shouldClick = okDownFresh && !longPressTriggered
+                            okDownFresh = false
+                            longPressTriggered = false
+                            if (shouldClick) onClick()
+                            true
+                        }
+                        else -> true
+                    }
+                } else {
+                    false
+                }
             }
-            .combinedClickable(
-                onClick = onClick,
-                onLongClick = onLongClick
+            .focusable(interactionSource = interactionSource)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
             )
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        Text(
+            text = number.toString().padStart(2, '0'),
+            color = if (focused) CaramelAccent else MochaMuted,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(30.dp)
+                .background(item.badgeColor, BadgeShape)
         ) {
             Text(
-                text = number.toString().padStart(2, '0'),
-                color = if (focused) CaramelAccent else MochaMuted,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold
+                text = item.abbr,
+                color = Color.White,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Black,
+                maxLines = 1
             )
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(30.dp)
-                    .background(badgeColor, RoundedCornerShape(7.dp))
-            ) {
-                Text(
-                    text = abbr,
-                    color = Color.White,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Black,
-                    maxLines = 1
-                )
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (isFav) "★ ${channel.name}" else channel.name,
-                    color = EspressoText,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = nowPlaying,
-                    color = MochaMuted,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.Center
+        ) {
+            Text(
+                text = if (item.isFav) "★ ${item.channel.name}" else item.channel.name,
+                color = EspressoText,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = item.nowPlaying,
+                color = MochaMuted,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -775,35 +1119,55 @@ fun ImportPlaylistDialog(
 ) {
     val server = remember { PhoneImportServer(8787, onPlaylistAdded) }
     val localIp = remember { server.getLocalIpAddress() }
+    val closeFocus = remember { FocusRequester() }
 
     DisposableEffect(Unit) {
         server.start()
         onDispose { server.stop() }
     }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = IvoryCard,
-        title = {
-            Text("Tambah Playlist dari HP", color = EspressoText, fontWeight = FontWeight.Bold)
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("1. Pastikan HP & TV di Wi-Fi yang sama.", color = EspressoText, fontSize = 14.sp)
-                Text("2. Buka browser di HP dan ketik alamat ini:", color = EspressoText, fontSize = 14.sp)
-                Text(
-                    text = "http://$localIp:8787",
-                    color = CaramelAccent,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Black
-                )
-                Text("3. Masukkan URL M3U lalu klik Kirim ke TV.", color = MochaMuted, fontSize = 13.sp)
-            }
-        },
-        confirmButton = {
-            CreamPill(label = "Tutup", selected = true, onClick = onDismiss)
+    LaunchedEffect(Unit) {
+        withFrameNanos { }
+        try {
+            closeFocus.requestFocus()
+        } catch (_: Exception) {
         }
-    )
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .width(440.dp)
+                .background(IvoryCard, CardShape)
+                .border(2.dp, CreamBorder, CardShape)
+                .padding(24.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "Tambah Playlist dari HP",
+                color = EspressoText,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Black
+            )
+            Text("1. Pastikan HP & TV di Wi-Fi yang sama.", color = EspressoText, fontSize = 14.sp)
+            Text("2. Buka browser di HP dan ketik alamat ini:", color = EspressoText, fontSize = 14.sp)
+            Text(
+                text = "http://$localIp:8787",
+                color = CaramelAccent,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Black
+            )
+            Text("3. Masukkan URL M3U lalu klik Kirim ke TV.", color = MochaMuted, fontSize = 13.sp)
+            Spacer(modifier = Modifier.height(4.dp))
+            CreamPill(
+                label = "Tutup",
+                selected = true,
+                fullWidth = true,
+                modifier = Modifier.focusRequester(closeFocus),
+                onClick = onDismiss
+            )
+        }
+    }
 }
 
 @Composable
@@ -811,52 +1175,76 @@ fun CreamPill(
     label: String,
     selected: Boolean,
     modifier: Modifier = Modifier,
+    fullWidth: Boolean = false,
+    onDownKey: (() -> Boolean)? = null,
     onClick: () -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
-    val bg by animateColorAsState(
-        targetValue = when {
-            focused -> CaramelAccent
-            selected -> CaramelSoft
-            else -> IvoryCard
-        },
-        animationSpec = tween(140),
-        label = "pillBg"
-    )
-    val textColor by animateColorAsState(
-        targetValue = when {
-            focused -> Color.White
-            selected -> CaramelAccent
-            else -> EspressoText
-        },
-        animationSpec = tween(140),
-        label = "pillText"
-    )
-    val scale by animateFloatAsState(
-        targetValue = if (focused) 1.04f else 1f,
-        animationSpec = tween(140),
-        label = "pillScale"
-    )
-    val border = BorderStroke(if (focused) 2.dp else 1.dp, if (focused || selected) CaramelAccent else CreamBorder)
+    var okPressedFresh by remember { mutableStateOf(false) }
+    val interactionSource = remember { MutableInteractionSource() }
 
-    Surface(
-        shape = RoundedCornerShape(24.dp),
-        color = bg,
-        border = border,
+    val bg = when {
+        focused -> CaramelAccent
+        selected -> CaramelSoft
+        else -> IvoryCard
+    }
+    val textColor = when {
+        focused -> Color.White
+        selected -> CaramelAccent
+        else -> EspressoText
+    }
+    val borderColor = if (focused || selected) CaramelAccent else CreamBorder
+    val borderWidth = if (focused) 2.dp else 1.dp
+
+    Box(
+        contentAlignment = if (fullWidth) Alignment.CenterStart else Alignment.Center,
         modifier = modifier
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
+            .then(if (fullWidth) Modifier.fillMaxWidth() else Modifier)
+            .background(bg, PillShape)
+            .border(borderWidth, borderColor, PillShape)
+            .onFocusChanged { state ->
+                focused = state.isFocused
+                if (!state.isFocused) okPressedFresh = false
             }
-            .onFocusChanged { focused = it.isFocused }
-            .clickable { onClick() }
+            .onKeyEvent { ev ->
+                val code = ev.nativeKeyEvent.keyCode
+                if (code == KeyEvent.KEYCODE_DPAD_DOWN && ev.type == KeyEventType.KeyDown && onDownKey != null) {
+                    return@onKeyEvent onDownKey()
+                }
+                if (isOkKeyCode(code)) {
+                    when (ev.type) {
+                        KeyEventType.KeyDown -> {
+                            if (ev.nativeKeyEvent.repeatCount == 0) {
+                                okPressedFresh = true
+                            }
+                            true
+                        }
+                        KeyEventType.KeyUp -> {
+                            val trigger = okPressedFresh
+                            okPressedFresh = false
+                            if (trigger) onClick()
+                            true
+                        }
+                        else -> true
+                    }
+                } else {
+                    false
+                }
+            }
+            .focusable(interactionSource = interactionSource)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 15.dp, vertical = 8.dp)
     ) {
         Text(
             text = label,
             color = textColor,
             fontSize = 13.sp,
             fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+            maxLines = 1
         )
     }
 }

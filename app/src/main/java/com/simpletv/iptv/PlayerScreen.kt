@@ -3,11 +3,6 @@ package com.simpletv.iptv
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
@@ -48,7 +43,7 @@ fun PlayerScreen(
     channels: List<Channel>,
     initialIndex: Int,
     epgMap: Map<String, List<EpgProgram>>,
-    onBack: () -> Unit
+    onBack: (lastWatchedUrl: String) -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -108,14 +103,17 @@ fun PlayerScreen(
     }
 
     LaunchedEffect(currentIndex, showOsd, retryTrigger) {
-        focusRequester.requestFocus()
+        try {
+            focusRequester.requestFocus()
+        } catch (_: Exception) {
+        }
         if (showOsd && errorMsg == null) {
             delay(4000)
             showOsd = false
         }
     }
 
-    BackHandler { onBack() }
+    BackHandler { onBack(channel.url) }
 
     val epgKey = channel.id.substringBeforeLast("_")
     val progs = epgMap[epgKey].orEmpty()
@@ -130,7 +128,7 @@ fun PlayerScreen(
             .focusRequester(focusRequester)
             .focusable()
             .onPreviewKeyEvent { ev ->
-                if (ev.type == KeyEventType.KeyDown) {
+                if (ev.type == KeyEventType.KeyDown && ev.nativeKeyEvent.repeatCount == 0) {
                     when (ev.nativeKeyEvent.keyCode) {
                         KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_UP -> {
                             currentIndex = (currentIndex - 1 + channels.size) % channels.size
@@ -142,7 +140,7 @@ fun PlayerScreen(
                             showOsd = true
                             true
                         }
-                        KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                        KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
                             if (errorMsg != null) {
                                 retryTrigger++
                             } else {
@@ -167,17 +165,13 @@ fun PlayerScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        AnimatedVisibility(
-            visible = showOsd || errorMsg != null,
-            enter = fadeIn() + slideInVertically { it / 4 },
-            exit = fadeOut() + slideOutVertically { it / 4 },
-            modifier = Modifier.align(Alignment.BottomStart)
-        ) {
+        if (showOsd || errorMsg != null) {
             Column(
                 modifier = Modifier
+                    .align(Alignment.BottomStart)
                     .fillMaxWidth()
                     .padding(horizontal = 44.dp, vertical = 32.dp)
-                    .background(Color(0xDE1F1D1A), RoundedCornerShape(16.dp))
+                    .background(Color(0xE61F1D1A), RoundedCornerShape(16.dp))
                     .padding(horizontal = 24.dp, vertical = 18.dp)
             ) {
                 Row(
