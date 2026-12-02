@@ -1,0 +1,30 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <!-- Warm Cappuccino Background -->
+    <path
+        android:fillColor="#B45309"
+        android:pathData="M0,0h320v180h-320z" />
+    <!-- Subtle Cream Accent Strip -->
+    <path
+        android:fillColor="#92400E"
+        android:pathData="M0,144h320v36h-320z" />
+    <!-- Cream TV Icon Box -->
+    <path
+        android:fillColor="#FFFDF9"
+        android:pathData="M116,42C116,37.58 119.58,34 124,34L196,34C200.42,34 204,37.58 204,42L204,98C204,102.42 200.42,106 196,106L124,106C119.58,106 116,102.42 116,98Z" />
+    <!-- Dark Screen -->
+    <path
+        android:fillColor="#1F1D1A"
+        android:pathData="M124,42L196,42L196,94L124,94Z" />
+    <!-- Caramel Play Triangle -->
+    <path
+        android:fillColor="#F59E0B"
+        android:pathData="M150,55L176,68L150,81Z" />
+    <!-- TV Stand -->
+    <path
+        android:fillColor="#FFFDF9"
+        android:pathData="M142,112L178,112L178,118L142,118Z" />
+</vector>
