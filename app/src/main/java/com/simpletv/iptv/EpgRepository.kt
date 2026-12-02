@@ -16,14 +16,10 @@ data class EpgProgram(
     val channelId: String,
     val title: String,
     val startMs: Long,
-    val stopMs: Long
+    val stopMs: Long,
+    val cachedTimeRangeWib: String
 ) {
-    fun timeRangeWib(): String {
-        val fmt = SimpleDateFormat("HH:mm", Locale.getDefault()).apply {
-            timeZone = TimeZone.getTimeZone("Asia/Jakarta")
-        }
-        return "${fmt.format(Date(startMs))} – ${fmt.format(Date(stopMs))} WIB"
-    }
+    fun timeRangeWib(): String = cachedTimeRangeWib
 
     fun isLive(nowMs: Long = System.currentTimeMillis()): Boolean = nowMs in startMs..stopMs
 
@@ -38,10 +34,18 @@ object EpgRepository {
     private const val PREFS = "simpletv_epg_cache"
     private const val KEY_XML = "epg_xml_v2"
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .build()
+    private val client = NetworkClient.okHttp
+
+    private val wibFormat = ThreadLocal.withInitial {
+        SimpleDateFormat("HH:mm", Locale.getDefault()).apply {
+            timeZone = TimeZone.getTimeZone("Asia/Jakarta")
+        }
+    }
+
+    private fun formatWibRange(startMs: Long, stopMs: Long): String {
+        val fmt = wibFormat.get()!!
+        return "${fmt.format(Date(startMs))} – ${fmt.format(Date(stopMs))} WIB"
+    }
 
     private val xmlDateFormats = listOf(
         SimpleDateFormat("yyyyMMddHHmmss Z", Locale.US),
@@ -122,7 +126,7 @@ object EpgRepository {
                         if (parser.name == "programme" && inProgramme) {
                             if (curChannel.isNotBlank() && curTitle.isNotBlank() && curStart > 0L) {
                                 map.getOrPut(curChannel) { mutableListOf() }
-                                    .add(EpgProgram(curChannel, curTitle, curStart, curStop))
+                                    .add(EpgProgram(curChannel, curTitle, curStart, curStop, formatWibRange(curStart, curStop)))
                             }
                             inProgramme = false
                         }

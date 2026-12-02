@@ -19,10 +19,7 @@ object PlaylistRepository {
     private const val KEY_M3U_CACHE = "cached_m3u_combined_v3"
     private const val KEY_CUSTOM_PLAYLISTS = "custom_playlists_v1"
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .build()
+    private val client = NetworkClient.okHttp
 
     fun getCustomPlaylists(context: Context): List<CustomPlaylist> {
         val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

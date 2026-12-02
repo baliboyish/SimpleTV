@@ -3,6 +3,11 @@ package com.simpletv.iptv
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
@@ -19,11 +24,14 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -33,8 +41,6 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
-import okhttp3.OkHttpClient
-import java.util.concurrent.TimeUnit
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -45,56 +51,63 @@ fun PlayerScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var currentIndex by remember { mutableIntStateOf(initialIndex.coerceIn(0, (channels.size - 1).coerceAtLeast(0))) }
+    var retryTrigger by remember { mutableIntStateOf(0) }
     val channel = channels.getOrNull(currentIndex) ?: return
 
     var showOsd by remember { mutableStateOf(true) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     val focusRequester = remember { FocusRequester() }
 
-    val okHttpClient = remember {
-        OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .followRedirects(true)
+    val dataSourceFactory = remember {
+        OkHttpDataSource.Factory(NetworkClient.okHttp)
+    }
+
+    val exoPlayer = remember {
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .build()
     }
 
-    val exoPlayer = remember(currentIndex) {
+    LaunchedEffect(currentIndex, retryTrigger) {
         errorMsg = null
         val headers = mutableMapOf<String, String>()
         headers["User-Agent"] = channel.userAgent.ifBlank {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 VLC/3.0.20"
         }
         if (channel.referer.isNotBlank()) headers["Referer"] = channel.referer
+        dataSourceFactory.setDefaultRequestProperties(headers)
 
-        val dataSourceFactory = OkHttpDataSource.Factory(okHttpClient)
-            .setDefaultRequestProperties(headers)
-
-        ExoPlayer.Builder(context)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
-            .build().apply {
-                setMediaItem(MediaItem.fromUri(channel.url))
-                playWhenReady = true
-                prepare()
-            }
+        exoPlayer.setMediaItem(MediaItem.fromUri(channel.url))
+        exoPlayer.playWhenReady = true
+        exoPlayer.prepare()
     }
 
-    DisposableEffect(exoPlayer) {
+    DisposableEffect(exoPlayer, lifecycleOwner) {
         val listener = object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
-                errorMsg = "Stream sedang gangguan (${error.errorCodeName}). Tekan Atas/Bawah untuk pindah channel."
+                errorMsg = "Stream gangguan (${error.errorCodeName}). Tekan OK untuk Retry atau Atas/Bawah pindah channel."
                 showOsd = true
             }
         }
+        val lifecycleObserver = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> exoPlayer.pause()
+                Lifecycle.Event.ON_RESUME -> exoPlayer.play()
+                else -> Unit
+            }
+        }
         exoPlayer.addListener(listener)
+        lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
             exoPlayer.removeListener(listener)
             exoPlayer.release()
         }
     }
 
-    LaunchedEffect(currentIndex, showOsd) {
+    LaunchedEffect(currentIndex, showOsd, retryTrigger) {
         focusRequester.requestFocus()
         if (showOsd && errorMsg == null) {
             delay(4000)
@@ -130,7 +143,11 @@ fun PlayerScreen(
                             true
                         }
                         KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
-                            showOsd = !showOsd
+                            if (errorMsg != null) {
+                                retryTrigger++
+                            } else {
+                                showOsd = !showOsd
+                            }
                             true
                         }
                         else -> false
@@ -146,15 +163,20 @@ fun PlayerScreen(
                 }
             },
             update = { view -> view.player = exoPlayer },
+            onRelease = { view -> view.player = null },
             modifier = Modifier.fillMaxSize()
         )
 
-        if (showOsd || errorMsg != null) {
+        AnimatedVisibility(
+            visible = showOsd || errorMsg != null,
+            enter = fadeIn() + slideInVertically { it / 4 },
+            exit = fadeOut() + slideOutVertically { it / 4 },
+            modifier = Modifier.align(Alignment.BottomStart)
+        ) {
             Column(
                 modifier = Modifier
-                    .align(Alignment.BottomStart)
                     .fillMaxWidth()
-                    .padding(32.dp)
+                    .padding(horizontal = 44.dp, vertical = 32.dp)
                     .background(Color(0xDE1F1D1A), RoundedCornerShape(16.dp))
                     .padding(horizontal = 24.dp, vertical = 18.dp)
             ) {
