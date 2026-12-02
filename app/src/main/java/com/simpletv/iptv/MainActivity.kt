@@ -165,6 +165,11 @@ fun SimpleTvApp() {
 
     optionsChannel?.let { ch ->
         val isFav = ch.url in favorites
+        var dialogReady by remember(ch.url) { mutableStateOf(false) }
+        LaunchedEffect(ch.url) {
+            kotlinx.coroutines.delay(350)
+            dialogReady = true
+        }
         AlertDialog(
             onDismissRequest = { optionsChannel = null },
             containerColor = IvoryCard,
@@ -177,6 +182,7 @@ fun SimpleTvApp() {
                         label = "⬆ Pindahkan ke Atas",
                         selected = false,
                         onClick = {
+                            if (!dialogReady) return@CreamPill
                             val updated = (listOf(ch.url) + pinnedTop.filter { it != ch.url })
                             pinnedTop = updated
                             saveStringList(context, "pinned_top_urls", updated)
@@ -187,6 +193,7 @@ fun SimpleTvApp() {
                         label = if (isFav) "★ Hapus dari Favorit" else "☆ Tambah ke Favorit",
                         selected = isFav,
                         onClick = {
+                            if (!dialogReady) return@CreamPill
                             val updated = if (isFav) favorites.filter { it != ch.url } else favorites + ch.url
                             favorites = updated
                             saveStringList(context, "favorites_urls", updated)
@@ -196,7 +203,7 @@ fun SimpleTvApp() {
                 }
             },
             confirmButton = {
-                CreamPill(label = "Tutup", selected = true, onClick = { optionsChannel = null })
+                CreamPill(label = "Tutup", selected = true, onClick = { if (dialogReady) optionsChannel = null })
             }
         )
     }

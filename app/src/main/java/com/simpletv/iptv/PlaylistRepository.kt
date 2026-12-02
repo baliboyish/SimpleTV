@@ -16,7 +16,7 @@ object PlaylistRepository {
     )
 
     private const val PREFS_NAME = "simpletv_cache"
-    private const val KEY_M3U_CACHE = "cached_m3u_combined_v2"
+    private const val KEY_M3U_CACHE = "cached_m3u_combined_v3"
     private const val KEY_CUSTOM_PLAYLISTS = "custom_playlists_v1"
 
     private val client = OkHttpClient.Builder()
