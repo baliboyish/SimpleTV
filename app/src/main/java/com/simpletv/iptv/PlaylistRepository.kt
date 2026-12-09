@@ -9,15 +9,15 @@ import java.io.File
 data class CustomPlaylist(val name: String, val url: String)
 
 object PlaylistRepository {
-    private val DEFAULT_URLS = listOf(
-        "https://raw.githubusercontent.com/baliboyish/iptv-news/main/nasional.m3u",
-        "https://raw.githubusercontent.com/baliboyish/iptv-news/main/main.m3u"
+    private val DEFAULT_SOURCES = listOf(
+        CustomPlaylist("Nasional TV", "https://raw.githubusercontent.com/baliboyish/iptv-news/main/nasional.m3u"),
+        CustomPlaylist("Main IPTV", "https://raw.githubusercontent.com/baliboyish/iptv-news/main/main.m3u")
     )
 
     private const val PREFS_NAME = "simpletv_cache"
     private const val KEY_M3U_CACHE = "cached_m3u_combined_v3"
     private const val KEY_CUSTOM_PLAYLISTS = "custom_playlists_v1"
-    private const val CACHE_FILE_NAME = "m3u_combined_v4.m3u"
+    private const val CACHE_FILE_NAME = "m3u_combined_v5.m3u"
     private const val CACHE_TTL_MS = 12L * 60 * 60 * 1000
 
     private val client = NetworkClient.okHttp
@@ -34,10 +34,13 @@ object PlaylistRepository {
             .toList()
     }
 
+    fun getAllSources(context: Context): List<CustomPlaylist> =
+        DEFAULT_SOURCES + getCustomPlaylists(context)
+
     fun addCustomPlaylist(context: Context, name: String, url: String) {
         val current = getCustomPlaylists(context).toMutableList()
         if (current.none { it.url == url }) {
-            current.add(CustomPlaylist(name.replace("|", " "), url))
+            current.add(CustomPlaylist(name.replace("|", " ").trim().ifBlank { "Playlist Saya" }, url))
             val serialized = current.joinToString("\n") { "${it.name}|${it.url}" }
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
@@ -69,15 +72,20 @@ object PlaylistRepository {
                 }
             }
 
-            val allUrls = DEFAULT_URLS + getCustomPlaylists(context).map { it.url }
+            val allSources = getAllSources(context)
             val combined = StringBuilder()
-            for (url in allUrls) {
+            for (source in allSources) {
                 try {
-                    val req = Request.Builder().url(url).build()
+                    val req = Request.Builder().url(source.url).build()
                     client.newCall(req).execute().use { res ->
                         if (res.isSuccessful) {
                             res.body?.string()?.let { body ->
-                                combined.append(body).append("\n")
+                                combined
+                                    .append(M3uParser.PLAYLIST_MARKER_PREFIX)
+                                    .append(source.name)
+                                    .append("\n")
+                                    .append(body)
+                                    .append("\n")
                             }
                         }
                     }
@@ -111,6 +119,6 @@ object PlaylistRepository {
 
             val legacyFallback = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .getString(KEY_M3U_CACHE, "") ?: ""
-            M3uParser.parse(legacyFallback)
+            M3uParser.parse(legacyFallback, defaultPlaylistName = "Nasional TV")
         }
 }

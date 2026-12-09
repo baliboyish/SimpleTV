@@ -7,10 +7,13 @@ data class Channel(
     val url: String,
     val logoUrl: String = "",
     val userAgent: String = "",
-    val referer: String = ""
+    val referer: String = "",
+    val playlistName: String = "Default"
 )
 
 object M3uParser {
+    const val PLAYLIST_MARKER_PREFIX = "#SIMPLETV-PLAYLIST:"
+
     private val groupRegex = Regex("""group-title="([^"]*)"""", RegexOption.IGNORE_CASE)
     private val idRegex = Regex("""tvg-id="([^"]*)"""", RegexOption.IGNORE_CASE)
     private val logoRegex = Regex("""tvg-logo="([^"]*)"""", RegexOption.IGNORE_CASE)
@@ -26,8 +29,9 @@ object M3uParser {
         return line.indexOf(',')
     }
 
-    fun parse(content: String): List<Channel> {
+    fun parse(content: String, defaultPlaylistName: String = "Default"): List<Channel> {
         val channels = mutableListOf<Channel>()
+        var currentPlaylist = defaultPlaylistName
         var currentName = ""
         var currentGroup = "Lainnya"
         var currentId = ""
@@ -41,6 +45,13 @@ object M3uParser {
             if (line.isEmpty()) continue
 
             when {
+                line.startsWith(PLAYLIST_MARKER_PREFIX, ignoreCase = true) -> {
+                    val markerName = line.substringAfter(":").trim()
+                    if (markerName.isNotEmpty()) {
+                        currentPlaylist = markerName
+                    }
+                    hasExtInf = false
+                }
                 line.startsWith("#EXTINF", ignoreCase = true) -> {
                     val comma = findExtInfCommaIndex(line)
                     currentName = if (comma >= 0) line.substring(comma + 1).trim() else "Channel"
@@ -80,7 +91,8 @@ object M3uParser {
                                 url = line,
                                 logoUrl = currentLogo,
                                 userAgent = currentUa,
-                                referer = currentRef
+                                referer = currentRef,
+                                playlistName = currentPlaylist
                             )
                         )
                     }

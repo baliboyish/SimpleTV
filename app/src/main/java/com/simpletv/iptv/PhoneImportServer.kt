@@ -76,6 +76,7 @@ class PhoneImportServer(
                                 }
 
                                 var statusMsg = ""
+                                var isError = false
                                 if (requestLine.startsWith("POST ")) {
                                     if (contentLength in 1..65536) {
                                         val bodyChars = CharArray(contentLength)
@@ -100,23 +101,25 @@ class PhoneImportServer(
                                         if (action == "delete") {
                                             if (url.isNotBlank()) {
                                                 onPlaylistDeleted(url)
-                                                statusMsg = "Playlist berhasil dihapus dan TV sedang dimuat ulang."
+                                                statusMsg = "Playlist berhasil dihapus. Daftar di TV sedang diperbarui."
                                             }
                                         } else {
                                             val name = params["name"]?.trim().orEmpty().ifBlank { "Playlist Saya" }
                                             if (url.startsWith("http://") || url.startsWith("https://")) {
                                                 onPlaylistAdded(name, url)
-                                                statusMsg = "Berhasil dikirim! Playlist '$name' sedang dimuat di TV."
+                                                statusMsg = "Terkirim! Playlist '$name' sedang dimuat di TV."
                                             } else {
                                                 statusMsg = "URL tidak valid. Pastikan diawali http:// atau https://"
+                                                isError = true
                                             }
                                         }
                                     } else if (contentLength != 0) {
                                         statusMsg = "Permintaan terlalu besar atau tidak valid."
+                                        isError = true
                                     }
                                 }
 
-                                val html = buildHtml(statusMsg, getCustomPlaylists())
+                                val html = buildHtml(statusMsg, isError, getCustomPlaylists())
                                 val bytes = html.toByteArray(Charsets.UTF_8)
                                 val out = sock.getOutputStream()
                                 out.write(
@@ -155,9 +158,9 @@ class PhoneImportServer(
         }
     }
 
-    private fun buildHtml(statusMsg: String, playlists: List<CustomPlaylist>): String {
+    private fun buildHtml(statusMsg: String, isError: Boolean, playlists: List<CustomPlaylist>): String {
         val listHtml = if (playlists.isEmpty()) {
-            "<p class='empty'>Belum ada playlist tambahan.</p>"
+            "<p class='empty'>Belum ada playlist tambahan. Tambahkan link M3U di atas.</p>"
         } else {
             playlists.joinToString("") { pl ->
                 val safeName = escapeHtml(pl.name)
@@ -179,7 +182,8 @@ class PhoneImportServer(
         }
 
         val statusBlock = if (statusMsg.isNotBlank()) {
-            "<div class='msg'>${escapeHtml(statusMsg)}</div>"
+            val cls = if (isError) "msg msg-err" else "msg msg-ok"
+            "<div class='$cls'>${escapeHtml(statusMsg)}</div>"
         } else ""
 
         return """
@@ -199,6 +203,7 @@ class PhoneImportServer(
             input[type=text],input[name=name],input[name=url]{width:100%;box-sizing:border-box;padding:11px;border-radius:8px;border:1px solid #4a3b2f;background:#120f0d;color:#fff;font-size:14px;margin-bottom:14px;}
             button[type=submit]{width:100%;padding:12px;border:none;border-radius:8px;background:#f59e0b;color:#120f0d;font-weight:800;font-size:15px;cursor:pointer;}
             .msg{margin-top:14px;padding:10px;border-radius:8px;background:#291e16;border:1px solid #b45309;color:#fde68a;font-size:13px;}
+            .msg-err{background:#2b1414;border-color:#b91c1c;color:#fecaca;}
             .pl-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px;border-radius:8px;background:#14100d;border:1px solid #33271e;margin-bottom:8px;}
             .pl-meta{min-width:0;flex:1;}
             .pl-name{font-size:14px;font-weight:700;color:#faf5ec;}
